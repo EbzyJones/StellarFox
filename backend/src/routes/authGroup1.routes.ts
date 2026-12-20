@@ -24,6 +24,9 @@ import { rateLimit } from '../middleware/rate-limit.middleware';
 import { AppError } from '../utils/AppError';
 import { pool } from '../config/db';
 import { getEnv } from '../config/env';
+import { authService } from '../services/auth.service';
+import { auditService } from '../services/audit.service';
+import { hashToken } from '../utils/tokenHash';
 
 const router = Router();
 
@@ -103,10 +106,24 @@ router.post(
         [normalizedEmail, username, passwordHash, stellar_wallet_address || null]
       );
 
+      const createdUser = insertResult.rows[0];
+
+      await auditService.record({
+        eventType: 'auth.register',
+        actorId: createdUser.id,
+        actorType: 'user',
+        targetType: 'user',
+        targetId: createdUser.id,
+        outcome: 'success',
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent') ?? null,
+        metadata: { email: normalizedEmail },
+      });
+
       res.status(201).json({
         success: true,
         message: 'User registered successfully',
-        data: insertResult.rows[0],
+        data: createdUser,
       });
     } catch (err) {
       next(err);
@@ -157,12 +174,31 @@ router.post(
       );
 
       if (userRes.rows.length === 0) {
+        await auditService.record({
+          eventType: 'auth.login',
+          actorType: 'anonymous',
+          outcome: 'failure',
+          ipAddress: req.ip,
+          userAgent: req.get('user-agent') ?? null,
+          metadata: { email: normalizedEmail, reason: 'unknown_user' },
+        });
         throw new AppError(401, 'Invalid email or password');
       }
 
       const user = userRes.rows[0];
       const valid = await bcrypt.compare(password, user.password_hash);
       if (!valid) {
+        await auditService.record({
+          eventType: 'auth.login',
+          actorId: user.id,
+          actorType: 'user',
+          targetType: 'user',
+          targetId: user.id,
+          outcome: 'failure',
+          ipAddress: req.ip,
+          userAgent: req.get('user-agent') ?? null,
+          metadata: { reason: 'invalid_password' },
+        });
         throw new AppError(401, 'Invalid email or password');
       }
 
@@ -176,6 +212,17 @@ router.post(
           { expiresIn: '5m' }
         );
 
+        await auditService.record({
+          eventType: 'auth.login.mfa_challenge',
+          actorId: user.id,
+          actorType: 'user',
+          targetType: 'user',
+          targetId: user.id,
+          outcome: 'success',
+          ipAddress: req.ip,
+          userAgent: req.get('user-agent') ?? null,
+        });
+
         res.status(200).json({
           success: true,
           requiresMfa: true,
@@ -185,22 +232,30 @@ router.post(
         return;
       }
 
-      const accessToken = jwt.sign(
-        { sub: user.id, type: 'access', role: user.role || 'user', sv: sessionVersion },
-        env.JWT_SECRET,
-        { expiresIn: '15m' }
-      );
+      const tokens = await authService.issueSessionTokens({
+        userId: user.id,
+        role: user.role || 'user',
+        sessionVersion,
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent') ?? null,
+      });
 
-      const refreshToken = jwt.sign(
-        { sub: user.id, type: 'refresh', sv: sessionVersion },
-        env.JWT_REFRESH_SECRET || env.JWT_SECRET,
-        { expiresIn: '7d' }
-      );
+      await auditService.record({
+        eventType: 'auth.login',
+        actorId: user.id,
+        actorType: 'user',
+        targetType: 'user',
+        targetId: user.id,
+        outcome: 'success',
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent') ?? null,
+        metadata: { sessionId: tokens.sessionId },
+      });
 
       res.status(200).json({
         success: true,
-        accessToken,
-        refreshToken,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
         expiresIn: 900,
         user: {
           id: user.id,
@@ -229,44 +284,28 @@ router.post(
   async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const { refreshToken } = req.body;
-      const env = getEnv();
-      const secret = env.JWT_REFRESH_SECRET || env.JWT_SECRET;
 
-      let payload: jwt.JwtPayload;
-      try {
-        payload = jwt.verify(refreshToken, secret) as jwt.JwtPayload;
-      } catch {
-        throw new AppError(401, 'Invalid or expired refresh token');
-      }
+      const rotated = await authService.rotateRefreshToken({
+        refreshToken,
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent') ?? null,
+      });
 
-      if (payload.type !== 'refresh') {
-        throw new AppError(401, 'Invalid token type');
-      }
-
-      const userId = payload.sub as string;
-      const userRes = await pool.query(
-        'SELECT id, session_version, role FROM users WHERE id = $1 LIMIT 1',
-        [userId]
-      );
-
-      if (userRes.rows.length === 0) {
-        throw new AppError(401, 'User not found');
-      }
-
-      const user = userRes.rows[0];
-      if ((payload.sv ?? 0) !== (user.session_version ?? 0)) {
-        throw new AppError(401, 'Session has been invalidated');
-      }
-
-      const newAccessToken = jwt.sign(
-        { sub: user.id, type: 'access', role: user.role || 'user', sv: user.session_version ?? 0 },
-        env.JWT_SECRET,
-        { expiresIn: '15m' }
-      );
+      await auditService.record({
+        eventType: 'auth.token.refresh',
+        actorId: rotated.userId,
+        actorType: 'user',
+        targetType: 'session',
+        targetId: rotated.sessionId,
+        outcome: 'success',
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent') ?? null,
+      });
 
       res.status(200).json({
         success: true,
-        accessToken: newAccessToken,
+        accessToken: rotated.accessToken,
+        refreshToken: rotated.refreshToken,
         expiresIn: 900,
       });
     } catch (err) {
@@ -299,6 +338,17 @@ router.post(
         'UPDATE users SET mfa_secret_pending = $1 WHERE id = $2',
         [secret, userId]
       );
+
+      await auditService.record({
+        eventType: 'auth.mfa.setup_initiated',
+        actorId: userId,
+        actorType: 'user',
+        targetType: 'user',
+        targetId: userId,
+        outcome: 'success',
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent') ?? null,
+      });
 
       res.status(200).json({
         success: true,
@@ -355,6 +405,27 @@ router.post(
         throw new AppError(422, 'Invalid MFA code format');
       }
 
+      const verified = await authService.verifyMfaCode({
+        userId,
+        code,
+        secret: user.mfa_secret_pending || user.mfa_secret,
+      });
+
+      if (!verified) {
+        await auditService.record({
+          eventType: 'auth.mfa.verify',
+          actorId: user.id,
+          actorType: 'user',
+          targetType: 'user',
+          targetId: user.id,
+          outcome: 'failure',
+          ipAddress: req.ip,
+          userAgent: req.get('user-agent') ?? null,
+          metadata: { reason: 'invalid_code' },
+        });
+        throw new AppError(401, 'Invalid MFA code');
+      }
+
       // If completing pending MFA enrollment, activate it
       if (user.mfa_secret_pending && !user.mfa_secret) {
         await pool.query(
@@ -364,22 +435,30 @@ router.post(
       }
 
       const sessionVersion = user.session_version ?? 0;
-      const accessToken = jwt.sign(
-        { sub: user.id, type: 'access', role: user.role || 'user', sv: sessionVersion },
-        env.JWT_SECRET,
-        { expiresIn: '15m' }
-      );
+      const tokens = await authService.issueSessionTokens({
+        userId: user.id,
+        role: user.role || 'user',
+        sessionVersion,
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent') ?? null,
+      });
 
-      const refreshToken = jwt.sign(
-        { sub: user.id, type: 'refresh', sv: sessionVersion },
-        env.JWT_REFRESH_SECRET || env.JWT_SECRET,
-        { expiresIn: '7d' }
-      );
+      await auditService.record({
+        eventType: 'auth.mfa.verify',
+        actorId: user.id,
+        actorType: 'user',
+        targetType: 'user',
+        targetId: user.id,
+        outcome: 'success',
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent') ?? null,
+        metadata: { sessionId: tokens.sessionId },
+      });
 
       res.status(200).json({
         success: true,
-        accessToken,
-        refreshToken,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
         expiresIn: 900,
         user: {
           id: user.id,
@@ -408,16 +487,30 @@ router.post(
   async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const { email } = req.body;
+      const normalizedEmail = email.toLowerCase();
       const resetToken = crypto.randomBytes(32).toString('hex');
-      const tokenHash = crypto.createHash('sha256').update(resetToken).digest('hex');
+      const tokenHash = hashToken(resetToken);
       const expiresAt = new Date(Date.now() + 3600_000); // 1 hour
 
-      await pool.query(
+      const updated = await pool.query(
         `UPDATE users
          SET password_reset_token = $1, password_reset_expires_at = $2
-         WHERE LOWER(email) = $3`,
-        [tokenHash, expiresAt, email.toLowerCase()]
+         WHERE LOWER(email) = $3
+         RETURNING id`,
+        [tokenHash, expiresAt, normalizedEmail]
       );
+
+      await auditService.record({
+        eventType: 'auth.password.reset_requested',
+        actorId: updated.rows[0]?.id ?? null,
+        actorType: updated.rows[0] ? 'user' : 'anonymous',
+        targetType: 'user',
+        targetId: updated.rows[0]?.id ?? null,
+        outcome: 'success',
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent') ?? null,
+        metadata: { email: normalizedEmail, userFound: updated.rows.length > 0 },
+      });
 
       // Return generic 200 response to prevent user enumeration
       res.status(200).json({
@@ -444,7 +537,7 @@ router.post(
   async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const { token, newPassword } = req.body;
-      const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+      const tokenHash = hashToken(token);
 
       const userRes = await pool.query(
         `SELECT id FROM users
@@ -454,6 +547,14 @@ router.post(
       );
 
       if (userRes.rows.length === 0) {
+        await auditService.record({
+          eventType: 'auth.password.reset_confirmed',
+          actorType: 'anonymous',
+          outcome: 'failure',
+          ipAddress: req.ip,
+          userAgent: req.get('user-agent') ?? null,
+          metadata: { reason: 'invalid_or_expired_token' },
+        });
         throw new AppError(400, 'Invalid or expired password reset token');
       }
 
@@ -471,6 +572,20 @@ router.post(
          WHERE id = $2`,
         [passwordHash, userId]
       );
+
+      await authService.revokeAllSessions(userId, 'password_reset');
+
+      await auditService.record({
+        eventType: 'auth.password.reset_confirmed',
+        actorId: userId,
+        actorType: 'user',
+        targetType: 'user',
+        targetId: userId,
+        outcome: 'success',
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent') ?? null,
+        metadata: { sessionsRevoked: true },
+      });
 
       res.status(200).json({
         success: true,
@@ -501,22 +616,19 @@ router.get(
       const { page, limit } = req.query as unknown as { page: number; limit: number };
       const offset = (page - 1) * limit;
 
-      const sessionsRes = await pool.query(
-        `SELECT id, ip_address, user_agent, last_active_at, created_at
-         FROM user_sessions
-         WHERE user_id = $1
-         ORDER BY last_active_at DESC
-         LIMIT $2 OFFSET $3`,
-        [userId, limit, offset]
-      );
+      const { sessions, total } = await authService.listSessions({
+        userId,
+        limit,
+        offset,
+      });
 
       res.status(200).json({
         success: true,
-        data: sessionsRes.rows,
+        data: sessions,
         pagination: {
           page,
           limit,
-          total: sessionsRes.rows.length,
+          total,
         },
       });
     } catch (err) {
@@ -543,10 +655,23 @@ router.delete(
       const userId = (req as unknown as Record<string, unknown>).userId as string;
       const { sessionId } = req.params;
 
-      await pool.query(
-        'DELETE FROM user_sessions WHERE id = $1 AND user_id = $2',
-        [sessionId, userId]
-      );
+      const revoked = await authService.revokeSession({ userId, sessionId });
+
+      await auditService.record({
+        eventType: 'auth.session.revoked',
+        actorId: userId,
+        actorType: 'user',
+        targetType: 'session',
+        targetId: sessionId,
+        outcome: revoked ? 'success' : 'failure',
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent') ?? null,
+        metadata: { reason: 'user_requested', found: revoked },
+      });
+
+      if (!revoked) {
+        throw new AppError(404, 'Session not found');
+      }
 
       res.status(200).json({
         success: true,

@@ -1,8 +1,8 @@
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
-import { randomUUID, createHash } from 'crypto';
+import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'crypto';
 import { drizzle } from 'drizzle-orm/node-postgres';
-import { eq, and } from 'drizzle-orm';
+import { eq, and, sql } from 'drizzle-orm';
 import * as schema from '../db/schema';
 import { encrypt, decrypt } from './crypto.service';
 import { generateSecret, generateQRCode, verifyToken } from './totp.service';
@@ -31,7 +31,270 @@ const TEMP_TOKEN_EXPIRES_IN = '5m';
 const RESET_TOKEN_EXPIRES_IN = '15m';
 const BCRYPT_ROUNDS = 12;
 
+// ---------------------------------------------------------------------------
+// Tunables (all overridable via env so ops can tighten without a deploy)
+// ---------------------------------------------------------------------------
+const MAX_CONCURRENT_SESSIONS = Number(env.MAX_CONCURRENT_SESSIONS || 5);
+const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
+const LOGIN_MAX_ATTEMPTS = Number(env.LOGIN_MAX_ATTEMPTS || 5);
+const LOGIN_WINDOW_SECONDS = Number(env.LOGIN_WINDOW_SECONDS || 15 * 60);
+const LOCKOUT_BASE_SECONDS = Number(env.LOCKOUT_BASE_SECONDS || 60);
+const LOCKOUT_MAX_SECONDS = Number(env.LOCKOUT_MAX_SECONDS || 24 * 60 * 60);
+const MAGIC_LINK_TTL_SECONDS = Number(env.MAGIC_LINK_TTL_SECONDS || 15 * 60);
+const MFA_CHALLENGE_TTL_SECONDS = 5 * 60;
+const WEBAUTHN_CHALLENGE_TTL_SECONDS = 5 * 60;
+const OAUTH_STATE_TTL_SECONDS = 10 * 60;
+
 const db = drizzle(pool, { schema });
+
+// ---------------------------------------------------------------------------
+// Redis key builders (centralised so hot-path lookups stay consistent)
+// ---------------------------------------------------------------------------
+const keys = {
+  loginAttempts: (identifier: string) => `auth:login_attempts:${identifier}`,
+  lockout: (identifier: string) => `auth:lockout:${identifier}`,
+  session: (sessionId: string) => `auth:session:${sessionId}`,
+  userSessions: (userId: string) => `auth:user_sessions:${userId}`,
+  refresh: (tokenHash: string) => `auth:refresh:${tokenHash}`,
+  mfaChallenge: (challengeId: string) => `auth:mfa_challenge:${challengeId}`,
+  magicLink: (tokenHash: string) => `auth:magic_link:${tokenHash}`,
+  oauthState: (state: string) => `auth:oauth_state:${state}`,
+  webauthnChallenge: (userId: string) => `auth:webauthn_challenge:${userId}`,
+  webauthnCredential: (credentialId: string) => `auth:webauthn_credential:${credentialId}`,
+} as const;
+
+// ---------------------------------------------------------------------------
+// Password hashing (bcrypt)
+// ---------------------------------------------------------------------------
+
+/** Hash a plaintext password with bcrypt. */
+export async function hashPassword(password: string): Promise<string> {
+  return bcrypt.hash(password, BCRYPT_ROUNDS);
+}
+
+/** Constant-time-ish verification of a plaintext password against a bcrypt hash. */
+export async function verifyPassword(password: string, hash: string): Promise<boolean> {
+  if (!hash) return false;
+  try {
+    return await bcrypt.compare(password, hash);
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Login rate limiting / brute-force detection / account lockout
+// ---------------------------------------------------------------------------
+
+/** Normalise an identifier (email or IP) so casing can't bypass the limiter. */
+function normaliseIdentifier(identifier: string): string {
+  return identifier.trim().toLowerCase();
+}
+
+/**
+ * Returns the number of seconds the identifier is locked out for, or 0 when
+ * it is not currently locked. Uses a single Redis GET on the hot path.
+ */
+export async function getLockoutRemaining(identifier: string): Promise<number> {
+  const ttl = await redis.ttl(keys.lockout(normaliseIdentifier(identifier)));
+  return ttl > 0 ? ttl : 0;
+}
+
+/**
+ * Records a failed login attempt. Once the failure count crosses the
+ * threshold the identifier is locked out with exponential backoff
+ * (base * 2^(n - threshold), capped at LOCKOUT_MAX_SECONDS).
+ *
+ * Returns the lockout duration in seconds (0 if not yet locked).
+ */
+export async function recordFailedLogin(identifier: string): Promise<number> {
+  const id = normaliseIdentifier(identifier);
+  const attemptsKey = keys.loginAttempts(id);
+
+  const attempts = await redis.incr(attemptsKey);
+  if (attempts === 1) {
+    await redis.expire(attemptsKey, LOGIN_WINDOW_SECONDS);
+  }
+
+  if (attempts < LOGIN_MAX_ATTEMPTS) return 0;
+
+  const overflow = attempts - LOGIN_MAX_ATTEMPTS;
+  const backoff = Math.min(
+    LOCKOUT_BASE_SECONDS * Math.pow(2, overflow),
+    LOCKOUT_MAX_SECONDS,
+  );
+  await redis.set(keys.lockout(id), '1', 'EX', backoff);
+  logger.warn({ identifier: id, attempts, backoff }, 'Account lockout triggered');
+  return backoff;
+}
+
+/** Clears failure counters after a successful authentication. */
+export async function clearLoginAttempts(identifier: string): Promise<void> {
+  const id = normaliseIdentifier(identifier);
+  await redis.del(keys.loginAttempts(id), keys.lockout(id));
+}
+
+/**
+ * Throws a 429 when the identifier is locked out. Called at the top of every
+ * credential-verifying entry point so brute-force attempts fail fast.
+ */
+async function assertNotLockedOut(identifier: string): Promise<void> {
+  const remaining = await getLockoutRemaining(identifier);
+  if (remaining > 0) {
+    throw new AppError(429, `Too many failed attempts. Try again in ${remaining} seconds.`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Device tracking + concurrent session management
+// ---------------------------------------------------------------------------
+
+export interface DeviceInfo {
+  userAgent?: string;
+  ip?: string;
+  deviceId?: string;
+  deviceName?: string;
+}
+
+export interface SessionRecord {
+  sessionId: string;
+  userId: string;
+  sessionVersion: number;
+  createdAt: number;
+  lastSeenAt: number;
+  device: DeviceInfo;
+}
+
+function parseDeviceInfo(device?: DeviceInfo): DeviceInfo {
+  return {
+    userAgent: device?.userAgent?.slice(0, 512),
+    ip: device?.ip,
+    deviceId: device?.deviceId,
+    deviceName: device?.deviceName?.slice(0, 128),
+  };
+}
+
+/**
+ * Creates a tracked session and enforces the per-user concurrent session
+ * limit. When the limit is exceeded the oldest sessions are evicted (their
+ * refresh tokens are revoked) so the newest login always wins.
+ */
+async function createSession(
+  userId: string,
+  sessionVersion: number,
+  device?: DeviceInfo,
+): Promise<SessionRecord> {
+  const sessionId = randomUUID();
+  const now = Date.now();
+  const record: SessionRecord = {
+    sessionId,
+    userId,
+    sessionVersion,
+    createdAt: now,
+    lastSeenAt: now,
+    device: parseDeviceInfo(device),
+  };
+
+  const userSessionsKey = keys.userSessions(userId);
+
+  // Pipeline the session write + index update to keep latency low.
+  const multi = redis.multi();
+  multi.set(keys.session(sessionId), JSON.stringify(record), 'EX', SESSION_TTL_SECONDS);
+  multi.zadd(userSessionsKey, now, sessionId);
+  multi.expire(userSessionsKey, SESSION_TTL_SECONDS);
+  await multi.exec();
+
+  await enforceConcurrentSessionLimit(userId);
+  return record;
+}
+
+/** Evicts the oldest sessions beyond MAX_CONCURRENT_SESSIONS. */
+async function enforceConcurrentSessionLimit(userId: string): Promise<void> {
+  const userSessionsKey = keys.userSessions(userId);
+  const count = await redis.zcard(userSessionsKey);
+  if (count <= MAX_CONCURRENT_SESSIONS) return;
+
+  const excess = count - MAX_CONCURRENT_SESSIONS;
+  const stale = await redis.zrange(userSessionsKey, 0, excess - 1);
+  if (stale.length === 0) return;
+
+  const multi = redis.multi();
+  for (const sessionId of stale) {
+    multi.del(keys.session(sessionId));
+    multi.zrem(userSessionsKey, sessionId);
+  }
+  await multi.exec();
+
+  // Revoke refresh tokens bound to the evicted sessions.
+  await Promise.all(stale.map((sessionId) => revokeSessionRefreshTokens(sessionId)));
+  logger.info({ userId, evicted: stale.length }, 'Concurrent session limit enforced');
+}
+
+/** Tracks refresh-token hashes per session so eviction can revoke them. */
+const sessionRefreshIndex = (sessionId: string) => `auth:session_refresh:${sessionId}`;
+
+async function revokeSessionRefreshTokens(sessionId: string): Promise<void> {
+  const indexKey = sessionRefreshIndex(sessionId);
+  const hashes = await redis.smembers(indexKey);
+  if (hashes.length > 0) {
+    const multi = redis.multi();
+    for (const h of hashes) multi.del(keys.refresh(h));
+    multi.del(indexKey);
+    await multi.exec();
+  }
+}
+
+/** Returns all active sessions for a user (newest first). */
+export async function listSessions(userId: string): Promise<SessionRecord[]> {
+  const sessionIds = await redis.zrevrange(keys.userSessions(userId), 0, -1);
+  if (sessionIds.length === 0) return [];
+
+  const raw = await redis.mget(sessionIds.map((id) => keys.session(id)));
+  const sessions: SessionRecord[] = [];
+  for (const entry of raw) {
+    if (!entry) continue;
+    try {
+      sessions.push(JSON.parse(entry) as SessionRecord);
+    } catch {
+      // ignore corrupt entries
+    }
+  }
+  return sessions;
+}
+
+/** Revokes a single session (and its refresh tokens). */
+export async function revokeSession(userId: string, sessionId: string): Promise<void> {
+  const multi = redis.multi();
+  multi.del(keys.session(sessionId));
+  multi.zrem(keys.userSessions(userId), sessionId);
+  await multi.exec();
+  await revokeSessionRefreshTokens(sessionId);
+}
+
+/** Revokes every session for a user (global logout). */
+export async function revokeAllSessions(userId: string): Promise<void> {
+  const sessionIds = await redis.zrange(keys.userSessions(userId), 0, -1);
+  const multi = redis.multi();
+  for (const sessionId of sessionIds) {
+    multi.del(keys.session(sessionId));
+  }
+  multi.del(keys.userSessions(userId));
+  await multi.exec();
+  await Promise.all(sessionIds.map((id) => revokeSessionRefreshTokens(id)));
+}
+
+/** Updates lastSeenAt for a session (best-effort, non-blocking). */
+export async function touchSession(sessionId: string): Promise<void> {
+  const raw = await redis.get(keys.session(sessionId));
+  if (!raw) return;
+  try {
+    const record = JSON.parse(raw) as SessionRecord;
+    record.lastSeenAt = Date.now();
+    await redis.set(keys.session(sessionId), JSON.stringify(record), 'KEEPTTL');
+  } catch {
+    // ignore
+  }
+}
 
 async function generateEmailVerificationToken(userId: string): Promise<string> {
   const token = randomUUID();
@@ -60,17 +323,34 @@ async function sendVerificationEmail(email: string, token: string, url: string):
 // ---------------------------------------------------------------------------
 // JWT helpers
 // ---------------------------------------------------------------------------
-function signAccess(userId: string, sessionVersion: number, role?: string): string {
+function signAccess(
+  userId: string,
+  sessionVersion: number,
+  role?: string,
+  sessionId?: string,
+): string {
   return jwt.sign(
-    { sub: userId, type: 'access', sv: sessionVersion, ...(role && { role }) },
+    {
+      sub: userId,
+      type: 'access',
+      sv: sessionVersion,
+      ...(sessionId && { sid: sessionId }),
+      ...(role && { role }),
+    },
     JWT_ACCESS_SECRET,
     { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions,
   );
 }
 
-function signRefresh(userId: string, sessionVersion: number): string {
+function signRefresh(userId: string, sessionVersion: number, sessionId?: string): string {
   return jwt.sign(
-    { sub: userId, type: 'refresh', sv: sessionVersion },
+    {
+      sub: userId,
+      type: 'refresh',
+      sv: sessionVersion,
+      ...(sessionId && { sid: sessionId }),
+      jti: randomUUID(),
+    },
     JWT_REFRESH_SECRET,
     { expiresIn: REFRESH_EXPIRES_IN } as jwt.SignOptions,
   );
@@ -158,7 +438,7 @@ export async function isSessionRevoked(userId: string, sessionVersion: number): 
  * the token can no longer be used even though the JWT itself is still valid.
  */
 function refreshTokenRedisKey(tokenHash: string): string {
-  return `refresh_token:${tokenHash}`;
+  return keys.refresh(tokenHash);
 }
 
 async function storeRefreshToken(token: string): Promise<void> {
@@ -170,7 +450,14 @@ async function storeRefreshToken(token: string): Promise<void> {
   if (ttl <= 0) return;
 
   const tokenHash = await sha256(token);
-  await redis.set(refreshTokenRedisKey(tokenHash), decoded!.sub as string, 'EX', ttl);
+  const multi = redis.multi();
+  multi.set(refreshTokenRedisKey(tokenHash), decoded!.sub as string, 'EX', ttl);
+  const sid = decoded?.sid as string | undefined;
+  if (sid) {
+    multi.sadd(sessionRefreshIndex(sid), tokenHash);
+    multi.expire(sessionRefreshIndex(sid), ttl);
+  }
+  await multi.exec();
 }
 
 async function isRefreshTokenActive(token: string): Promise<boolean> {
@@ -181,7 +468,12 @@ async function isRefreshTokenActive(token: string): Promise<boolean> {
 
 async function revokeRefreshToken(token: string): Promise<void> {
   const tokenHash = await sha256(token);
-  await redis.del(refreshTokenRedisKey(tokenHash));
+  const decoded = jwt.decode(token) as jwt.JwtPayload | null;
+  const sid = decoded?.sid as string | undefined;
+  const multi = redis.multi();
+  multi.del(refreshTokenRedisKey(tokenHash));
+  if (sid) multi.srem(sessionRefreshIndex(sid), tokenHash);
+  await multi.exec();
 }
 
 export async function isEmailVerified(userId: string): Promise<boolean> {
@@ -246,24 +538,44 @@ export async function register(
 export async function login(
   email: string,
   password: string,
-): Promise<{ accessToken: string; refreshToken: string } | { requires2FA: true; tempToken: string }> {
+  device?: DeviceInfo,
+): Promise<
+  | { accessToken: string; refreshToken: string; sessionId: string }
+  | { requires2FA: true; tempToken: string }
+> {
+  const identifier = normaliseIdentifier(email);
+  await assertNotLockedOut(identifier);
+
   const user = await db.query.users.findFirst({
     where: eq(users.email, email),
   });
-  if (!user) throw new AppError(401, 'Invalid credentials');
 
-  const passwordValid = await bcrypt.compare(password, user.password_hash);
-  if (!passwordValid) throw new AppError(401, 'Invalid credentials');
+  // Always run a bcrypt comparison to avoid timing-based user enumeration.
+  const hash = user?.password_hash || '$2b$12$invalidinvalidinvalidinvalidinvalidinvalidinvalidinvalidin';
+  const passwordValid = await verifyPassword(password, hash);
+
+  if (!user || !passwordValid) {
+    await recordFailedLogin(identifier);
+    throw new AppError(401, 'Invalid credentials');
+  }
+
+  await clearLoginAttempts(identifier);
 
   if (user.two_factor_enabled) {
     return { requires2FA: true, tempToken: signTemp(user.id) };
   }
 
-  const accessToken = signAccess(user.id, user.session_version, user.role === 'admin' ? 'admin' : undefined);
-  const refreshToken = signRefresh(user.id, user.session_version);
+  const session = await createSession(user.id, user.session_version, device);
+  const accessToken = signAccess(
+    user.id,
+    user.session_version,
+    user.role === 'admin' ? 'admin' : undefined,
+    session.sessionId,
+  );
+  const refreshToken = signRefresh(user.id, user.session_version, session.sessionId);
   await storeRefreshToken(refreshToken);
 
-  return { accessToken, refreshToken };
+  return { accessToken, refreshToken, sessionId: session.sessionId };
 }
 
 /**

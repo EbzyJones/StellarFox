@@ -8,13 +8,23 @@ import { logger } from '../utils/logger';
  */
 function parseAllowedOrigins(): string[] {
   const env = getEnv();
-  const origins = env.ALLOWED_ORIGINS.split(',').map((origin) => origin.trim()).filter(Boolean);
-  
+  const rawOrigins = env.ALLOWED_ORIGINS.split(',').map((origin) => origin.trim()).filter(Boolean);
+
+  // Never allow wildcard origins: they are incompatible with credentialed requests
+  // and would defeat the explicit-allowlist policy enforced by the security headers.
+  const origins = rawOrigins.filter((origin) => {
+    if (origin === '*' || origin.includes('*')) {
+      logger.warn({ origin }, 'CORS: Wildcard origin ignored');
+      return false;
+    }
+    return true;
+  });
+
   if (origins.length === 0) {
     logger.warn('ALLOWED_ORIGINS is empty or invalid, defaulting to http://localhost:3000');
     return ['http://localhost:3000'];
   }
-  
+
   return origins;
 }
 
@@ -47,9 +57,24 @@ export function createCorsMiddleware() {
       }
     },
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
-    exposedHeaders: ['X-API-Version'],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-Requested-With',
+      'X-CSRF-Token',
+      'X-Request-Id',
+      'Accept',
+      'Accept-Language',
+    ],
     exposedHeaders: [
+      'X-API-Version',
+      'X-Request-Id',
+      'X-Content-Type-Options',
+      'X-Frame-Options',
+      'Referrer-Policy',
+      'Permissions-Policy',
+      'Content-Security-Policy',
+      'Content-Security-Policy-Report-Only',
       'RateLimit-Limit',
       'RateLimit-Remaining',
       'RateLimit-Reset',
@@ -60,6 +85,7 @@ export function createCorsMiddleware() {
     ],
     credentials: true,
     maxAge: 3600, // Preflight cache for 1 hour
+    optionsSuccessStatus: 204,
   });
 }
 

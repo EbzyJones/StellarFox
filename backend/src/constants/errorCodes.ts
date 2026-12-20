@@ -35,6 +35,62 @@ export const ERROR_CODES = {
   INVALID_CREDENTIALS: 'INVALID_CREDENTIALS',
   TOKEN_EXPIRED: 'TOKEN_EXPIRED',
 
+  // Authentication: Account & Lockout
+  ACCOUNT_LOCKED: 'ACCOUNT_LOCKED',
+  ACCOUNT_DISABLED: 'ACCOUNT_DISABLED',
+  ACCOUNT_NOT_VERIFIED: 'ACCOUNT_NOT_VERIFIED',
+  EMAIL_ALREADY_REGISTERED: 'EMAIL_ALREADY_REGISTERED',
+  WEAK_PASSWORD: 'WEAK_PASSWORD',
+  BRUTE_FORCE_DETECTED: 'BRUTE_FORCE_DETECTED',
+
+  // Authentication: MFA
+  MFA_REQUIRED: 'MFA_REQUIRED',
+  MFA_INVALID_CODE: 'MFA_INVALID_CODE',
+  MFA_ALREADY_ENABLED: 'MFA_ALREADY_ENABLED',
+  MFA_NOT_ENABLED: 'MFA_NOT_ENABLED',
+  MFA_CHALLENGE_EXPIRED: 'MFA_CHALLENGE_EXPIRED',
+  MFA_ATTEMPTS_EXCEEDED: 'MFA_ATTEMPTS_EXCEEDED',
+
+  // Authentication: Magic Links
+  MAGIC_LINK_INVALID: 'MAGIC_LINK_INVALID',
+  MAGIC_LINK_EXPIRED: 'MAGIC_LINK_EXPIRED',
+  MAGIC_LINK_ALREADY_USED: 'MAGIC_LINK_ALREADY_USED',
+
+  // Authentication: Sessions & Tokens
+  SESSION_NOT_FOUND: 'SESSION_NOT_FOUND',
+  SESSION_EXPIRED: 'SESSION_EXPIRED',
+  SESSION_LIMIT_EXCEEDED: 'SESSION_LIMIT_EXCEEDED',
+  TOKEN_INVALID: 'TOKEN_INVALID',
+  TOKEN_REVOKED: 'TOKEN_REVOKED',
+  REFRESH_TOKEN_INVALID: 'REFRESH_TOKEN_INVALID',
+  REFRESH_TOKEN_REUSED: 'REFRESH_TOKEN_REUSED',
+
+  // Authentication: OAuth2
+  OAUTH_PROVIDER_UNSUPPORTED: 'OAUTH_PROVIDER_UNSUPPORTED',
+  OAUTH_STATE_MISMATCH: 'OAUTH_STATE_MISMATCH',
+  OAUTH_EXCHANGE_FAILED: 'OAUTH_EXCHANGE_FAILED',
+  OAUTH_ACCOUNT_UNLINKED: 'OAUTH_ACCOUNT_UNLINKED',
+
+  // Authentication: WebAuthn / FIDO2
+  WEBAUTHN_REGISTRATION_FAILED: 'WEBAUTHN_REGISTRATION_FAILED',
+  WEBAUTHN_AUTHENTICATION_FAILED: 'WEBAUTHN_AUTHENTICATION_FAILED',
+  WEBAUTHN_CREDENTIAL_NOT_FOUND: 'WEBAUTHN_CREDENTIAL_NOT_FOUND',
+  WEBAUTHN_CHALLENGE_EXPIRED: 'WEBAUTHN_CHALLENGE_EXPIRED',
+
+  // Rate Limiting
+  RATE_LIMIT_EXCEEDED: 'RATE_LIMIT_EXCEEDED',
+
+  // Audit & Security
+  AUDIT_LOG_WRITE_FAILED: 'AUDIT_LOG_WRITE_FAILED',
+  AUDIT_LOG_NOT_FOUND: 'AUDIT_LOG_NOT_FOUND',
+  AUDIT_QUERY_INVALID: 'AUDIT_QUERY_INVALID',
+  AUDIT_INTEGRITY_VIOLATION: 'AUDIT_INTEGRITY_VIOLATION',
+  SECURITY_POLICY_VIOLATION: 'SECURITY_POLICY_VIOLATION',
+  API_KEY_INVALID: 'API_KEY_INVALID',
+  API_KEY_REVOKED: 'API_KEY_REVOKED',
+  API_KEY_EXPIRED: 'API_KEY_EXPIRED',
+  API_KEY_LIMIT_EXCEEDED: 'API_KEY_LIMIT_EXCEEDED',
+
   // Admin/Oracle Errors
   ADMIN_ONLY: 'ADMIN_ONLY',
   ORACLE_ONLY: 'ORACLE_ONLY',
@@ -94,6 +150,62 @@ export const ERROR_CODE_DESCRIPTIONS: Record<ErrorCode, string> = {
   FORBIDDEN: 'User does not have permission to access this resource',
   INVALID_CREDENTIALS: 'Provided credentials are invalid',
   TOKEN_EXPIRED: 'Authentication token has expired',
+
+  // Auth: Account & Lockout
+  ACCOUNT_LOCKED: 'The account is temporarily locked due to too many failed attempts',
+  ACCOUNT_DISABLED: 'The account has been disabled by an administrator',
+  ACCOUNT_NOT_VERIFIED: 'The account email address has not been verified',
+  EMAIL_ALREADY_REGISTERED: 'An account with this email address already exists',
+  WEAK_PASSWORD: 'The provided password does not meet the password policy',
+  BRUTE_FORCE_DETECTED: 'Repeated failed authentication attempts detected; access is blocked',
+
+  // Auth: MFA
+  MFA_REQUIRED: 'Multi-factor authentication is required to complete this request',
+  MFA_INVALID_CODE: 'The provided multi-factor authentication code is invalid',
+  MFA_ALREADY_ENABLED: 'Multi-factor authentication is already enabled for this account',
+  MFA_NOT_ENABLED: 'Multi-factor authentication is not enabled for this account',
+  MFA_CHALLENGE_EXPIRED: 'The multi-factor authentication challenge has expired',
+  MFA_ATTEMPTS_EXCEEDED: 'Too many invalid multi-factor authentication attempts',
+
+  // Auth: Magic Links
+  MAGIC_LINK_INVALID: 'The magic link is invalid',
+  MAGIC_LINK_EXPIRED: 'The magic link has expired',
+  MAGIC_LINK_ALREADY_USED: 'The magic link has already been used',
+
+  // Auth: Sessions & Tokens
+  SESSION_NOT_FOUND: 'The requested session does not exist',
+  SESSION_EXPIRED: 'The session has expired and must be re-established',
+  SESSION_LIMIT_EXCEEDED: 'Maximum number of concurrent sessions reached',
+  TOKEN_INVALID: 'The provided token is malformed or invalid',
+  TOKEN_REVOKED: 'The provided token has been revoked',
+  REFRESH_TOKEN_INVALID: 'The refresh token is invalid',
+  REFRESH_TOKEN_REUSED: 'Refresh token reuse detected; all sessions have been revoked',
+
+  // Auth: OAuth2
+  OAUTH_PROVIDER_UNSUPPORTED: 'The requested OAuth2 provider is not supported',
+  OAUTH_STATE_MISMATCH: 'OAuth2 state parameter does not match; request rejected',
+  OAUTH_EXCHANGE_FAILED: 'Failed to exchange authorization code with the OAuth2 provider',
+  OAUTH_ACCOUNT_UNLINKED: 'The OAuth2 account is not linked to any user',
+
+  // Auth: WebAuthn / FIDO2
+  WEBAUTHN_REGISTRATION_FAILED: 'WebAuthn credential registration failed',
+  WEBAUTHN_AUTHENTICATION_FAILED: 'WebAuthn authentication failed',
+  WEBAUTHN_CREDENTIAL_NOT_FOUND: 'The referenced WebAuthn credential was not found',
+  WEBAUTHN_CHALLENGE_EXPIRED: 'The WebAuthn challenge has expired',
+
+  // Rate Limiting
+  RATE_LIMIT_EXCEEDED: 'Too many requests; please retry later',
+
+  // Audit & Security
+  AUDIT_LOG_WRITE_FAILED: 'Failed to persist the audit log entry',
+  AUDIT_LOG_NOT_FOUND: 'The requested audit log entry was not found',
+  AUDIT_QUERY_INVALID: 'The audit log query parameters are invalid',
+  AUDIT_INTEGRITY_VIOLATION: 'Audit log integrity verification failed',
+  SECURITY_POLICY_VIOLATION: 'The request violates a security policy',
+  API_KEY_INVALID: 'The provided API key is invalid',
+  API_KEY_REVOKED: 'The provided API key has been revoked',
+  API_KEY_EXPIRED: 'The provided API key has expired',
+  API_KEY_LIMIT_EXCEEDED: 'The API key has exceeded its usage limit',
 
   // Admin/Oracle
   ADMIN_ONLY: 'This operation requires admin privileges',

@@ -13,6 +13,9 @@ import { getEnv } from '../config/env';
 import { password_reset_tokens, users } from '../db/schema';
 import { AppError } from '../utils/AppError';
 import { logger } from '../utils/logger';
+import { auditLog, AuditEvent } from './audit.service';
+import { recordLoginAttempt, isAccountLocked, lockAccount } from './rateLimit.service';
+import { createSession, revokeSession, revokeAllSessions } from './session.service';
 
 const env = getEnv();
 const JWT_SECRET = env.JWT_SECRET;
@@ -246,22 +249,42 @@ export async function register(
 export async function login(
   email: string,
   password: string,
+  context: { ip?: string; userAgent?: string } = {},
 ): Promise<{ accessToken: string; refreshToken: string } | { requires2FA: true; tempToken: string }> {
+  const locked = await isAccountLocked(email);
+  if (locked) {
+    await auditLog(AuditEvent.LOGIN_FAILED, { email, reason: 'account_locked', ...context });
+    throw new AppError(423, 'Account temporarily locked due to too many failed attempts');
+  }
+
   const user = await db.query.users.findFirst({
     where: eq(users.email, email),
   });
-  if (!user) throw new AppError(401, 'Invalid credentials');
+  if (!user) {
+    await recordLoginAttempt(email, false, context.ip);
+    await auditLog(AuditEvent.LOGIN_FAILED, { email, reason: 'unknown_user', ...context });
+    throw new AppError(401, 'Invalid credentials');
+  }
 
   const passwordValid = await bcrypt.compare(password, user.password_hash);
-  if (!passwordValid) throw new AppError(401, 'Invalid credentials');
+  if (!passwordValid) {
+    await recordLoginAttempt(email, false, context.ip);
+    await auditLog(AuditEvent.LOGIN_FAILED, { userId: user.id, email, reason: 'bad_password', ...context });
+    throw new AppError(401, 'Invalid credentials');
+  }
+
+  await recordLoginAttempt(email, true, context.ip);
 
   if (user.two_factor_enabled) {
+    await auditLog(AuditEvent.LOGIN_2FA_REQUIRED, { userId: user.id, ...context });
     return { requires2FA: true, tempToken: signTemp(user.id) };
   }
 
   const accessToken = signAccess(user.id, user.session_version, user.role === 'admin' ? 'admin' : undefined);
   const refreshToken = signRefresh(user.id, user.session_version);
   await storeRefreshToken(refreshToken);
+  await createSession(user.id, refreshToken, context);
+  await auditLog(AuditEvent.LOGIN_SUCCESS, { userId: user.id, ...context });
 
   return { accessToken, refreshToken };
 }
@@ -301,12 +324,27 @@ export async function refreshAccessToken(refreshToken: string): Promise<{ access
  * be used to mint access tokens, even though the JWT itself hasn't expired.
  */
 export async function logout(refreshToken: string): Promise<void> {
+  let payload: jwt.JwtPayload;
   try {
-    verifyJwt(refreshToken, 'refresh');
+    payload = verifyJwt(refreshToken, 'refresh');
   } catch {
     return;
   }
   await revokeRefreshToken(refreshToken);
+  await revokeSession(refreshToken);
+  await auditLog(AuditEvent.LOGOUT, { userId: payload.sub as string });
+}
+
+/** Revoke every active session for a user (e.g. "log out everywhere"). */
+export async function logoutAll(userId: string): Promise<void> {
+  const user = await db.query.users.findFirst({ where: eq(users.id, userId) });
+  if (!user) throw new AppError(404, 'User not found');
+  const oldVersion = user.session_version;
+  await db.update(users).set({ session_version: oldVersion + 1, updated_at: new Date() })
+    .where(eq(users.id, userId));
+  await blockOldSessions(userId, oldVersion);
+  await revokeAllSessions(userId);
+  await auditLog(AuditEvent.LOGOUT_ALL, { userId });
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +461,8 @@ export async function resetPassword(token: string, newPassword: string): Promise
 
   // 7. Write tombstones to Redis so in-flight tokens are rejected immediately
   await blockOldSessions(userId, oldVersion);
+  await revokeAllSessions(userId);
+  await auditLog(AuditEvent.PASSWORD_RESET, { userId });
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +548,8 @@ export async function verify2FA(
   const accessToken = signAccess(userId, user.session_version, user.role === 'admin' ? 'admin' : undefined);
   const refreshToken = signRefresh(userId, user.session_version);
   await storeRefreshToken(refreshToken);
+  await createSession(userId, refreshToken, {});
+  await auditLog(AuditEvent.LOGIN_2FA_SUCCESS, { userId });
 
   return { accessToken, refreshToken };
 }

@@ -1179,3 +1179,290 @@ export type WebhookSubscription = typeof webhookSubscriptions.$inferSelect;
 export type NewWebhookSubscription = typeof webhookSubscriptions.$inferInsert;
 export type WebhookDelivery = typeof webhookDeliveries.$inferSelect;
 export type NewWebhookDelivery = typeof webhookDeliveries.$inferInsert;
+
+// ---------------------------------------------------------------------------
+// Authentication: sessions, refresh tokens, MFA factors, magic links, OAuth2,
+// WebAuthn, login attempts / lockouts
+// ---------------------------------------------------------------------------
+
+export const sessions = pgTable(
+  'sessions',
+  {
+    id: text('id').primaryKey(),
+    user_id: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    /** SHA-256 of the opaque refresh token; never store plaintext. */
+    refresh_token_hash: text('refresh_token_hash').notNull().unique(),
+    device_id: text('device_id'),
+    device_name: text('device_name'),
+    device_type: text('device_type'), // 'desktop' | 'mobile' | 'tablet' | 'api'
+    ip_address: text('ip_address'),
+    user_agent: text('user_agent'),
+    expires_at: timestamp('expires_at', { withTimezone: true }).notNull(),
+    revoked_at: timestamp('revoked_at', { withTimezone: true }),
+    revoked_reason: text('revoked_reason'),
+    last_used_at: timestamp('last_used_at', { withTimezone: true }),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    user_id_idx: index('sessions_user_id_idx').on(table.user_id),
+    refresh_token_hash_idx: uniqueIndex('sessions_refresh_token_hash_idx').on(
+      table.refresh_token_hash,
+    ),
+    expires_at_idx: index('sessions_expires_at_idx').on(table.expires_at),
+    active_idx: index('sessions_active_idx').on(table.user_id, table.revoked_at, table.expires_at),
+    device_idx: index('sessions_device_idx').on(table.user_id, table.device_id),
+  }),
+);
+
+export const refresh_tokens = pgTable(
+  'refresh_tokens',
+  {
+    id: text('id').primaryKey(),
+    session_id: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    user_id: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    token_hash: text('token_hash').notNull().unique(),
+    /** Rotation chain: id of the token this one replaced, if any. */
+    replaced_by: text('replaced_by'),
+    expires_at: timestamp('expires_at', { withTimezone: true }).notNull(),
+    revoked_at: timestamp('revoked_at', { withTimezone: true }),
+    used_at: timestamp('used_at', { withTimezone: true }),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    session_id_idx: index('refresh_tokens_session_id_idx').on(table.session_id),
+    user_id_idx: index('refresh_tokens_user_id_idx').on(table.user_id),
+    token_hash_idx: uniqueIndex('refresh_tokens_token_hash_idx').on(table.token_hash),
+    expires_at_idx: index('refresh_tokens_expires_at_idx').on(table.expires_at),
+  }),
+);
+
+export const mfa_factors = pgTable(
+  'mfa_factors',
+  {
+    id: text('id').primaryKey(),
+    user_id: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    type: text('type').notNull(), // 'totp' | 'sms' | 'email'
+    /** Encrypted secret / payload (TOTP secret, phone number, email address). */
+    secret_encrypted: text('secret_encrypted').notNull(),
+    /** Encrypted JSON array of hashed backup codes. */
+    backup_codes_encrypted: text('backup_codes_encrypted'),
+    verified: boolean('verified').notNull().default(false),
+    verified_at: timestamp('verified_at', { withTimezone: true }),
+    last_used_at: timestamp('last_used_at', { withTimezone: true }),
+    metadata: jsonb('metadata'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    user_id_idx: index('mfa_factors_user_id_idx').on(table.user_id),
+    user_type_idx: index('mfa_factors_user_type_idx').on(table.user_id, table.type),
+  }),
+);
+
+export const magic_link_tokens = pgTable(
+  'magic_link_tokens',
+  {
+    id: text('id').primaryKey(),
+    user_id: text('user_id').references(() => users.id, { onDelete: 'cascade' }),
+    email: text('email').notNull(),
+    token_hash: text('token_hash').notNull().unique(),
+    expires_at: timestamp('expires_at', { withTimezone: true }).notNull(),
+    used_at: timestamp('used_at', { withTimezone: true }),
+    ip_address: text('ip_address'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    email_idx: index('magic_link_tokens_email_idx').on(table.email),
+    token_hash_idx: uniqueIndex('magic_link_tokens_token_hash_idx').on(table.token_hash),
+    expires_at_idx: index('magic_link_tokens_expires_at_idx').on(table.expires_at),
+  }),
+);
+
+export const oauth_accounts = pgTable(
+  'oauth_accounts',
+  {
+    id: text('id').primaryKey(),
+    user_id: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    provider: text('provider').notNull(), // 'google' | 'github' | 'apple' | ...
+    provider_account_id: text('provider_account_id').notNull(),
+    /** Encrypted OAuth tokens. */
+    access_token_encrypted: text('access_token_encrypted'),
+    refresh_token_encrypted: text('refresh_token_encrypted'),
+    token_expires_at: timestamp('token_expires_at', { withTimezone: true }),
+    profile: jsonb('profile'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    user_id_idx: index('oauth_accounts_user_id_idx').on(table.user_id),
+    provider_account_idx: uniqueIndex('oauth_accounts_provider_account_idx').on(
+      table.provider,
+      table.provider_account_id,
+    ),
+  }),
+);
+
+export const webauthn_credentials = pgTable(
+  'webauthn_credentials',
+  {
+    id: text('id').primaryKey(),
+    user_id: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    credential_id: text('credential_id').notNull().unique(),
+    public_key: text('public_key').notNull(),
+    counter: integer('counter').notNull().default(0),
+    transports: jsonb('transports'),
+    device_type: text('device_type'),
+    backed_up: boolean('backed_up').default(false),
+    name: text('name'),
+    last_used_at: timestamp('last_used_at', { withTimezone: true }),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    user_id_idx: index('webauthn_credentials_user_id_idx').on(table.user_id),
+    credential_id_idx: uniqueIndex('webauthn_credentials_credential_id_idx').on(
+      table.credential_id,
+    ),
+  }),
+);
+
+export const login_attempts = pgTable(
+  'login_attempts',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    email: text('email'),
+    user_id: text('user_id'),
+    ip_address: text('ip_address'),
+    user_agent: text('user_agent'),
+    success: boolean('success').notNull().default(false),
+    failure_reason: text('failure_reason'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    email_created_idx: index('login_attempts_email_created_idx').on(table.email, table.created_at),
+    ip_created_idx: index('login_attempts_ip_created_idx').on(table.ip_address, table.created_at),
+    user_id_idx: index('login_attempts_user_id_idx').on(table.user_id),
+    created_at_idx: index('login_attempts_created_at_idx').on(table.created_at),
+  }),
+);
+
+export const account_lockouts = pgTable(
+  'account_lockouts',
+  {
+    id: text('id').primaryKey(),
+    user_id: text('user_id').references(() => users.id, { onDelete: 'cascade' }),
+    email: text('email'),
+    ip_address: text('ip_address'),
+    reason: text('reason').notNull(),
+    failed_attempts: integer('failed_attempts').notNull().default(0),
+    locked_at: timestamp('locked_at', { withTimezone: true }).notNull().defaultNow(),
+    locked_until: timestamp('locked_until', { withTimezone: true }).notNull(),
+    unlocked_at: timestamp('unlocked_at', { withTimezone: true }),
+    unlocked_by: text('unlocked_by'),
+  },
+  (table) => ({
+    user_id_idx: index('account_lockouts_user_id_idx').on(table.user_id),
+    email_idx: index('account_lockouts_email_idx').on(table.email),
+    locked_until_idx: index('account_lockouts_locked_until_idx').on(table.locked_until),
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Encryption & key management: KEK/DEK hierarchy, rotation
+// ---------------------------------------------------------------------------
+
+export const encryption_keys = pgTable(
+  'encryption_keys',
+  {
+    id: text('id').primaryKey(),
+    /** Logical key identifier shared across versions. */
+    key_id: text('key_id').notNull(),
+    version: integer('version').notNull().default(1),
+    /** Data domain: 'pii' | 'financial' | 'api_key' | 'credential' | 'general' */
+    domain: text('domain').notNull(),
+    /** DEK wrapped (encrypted) by the KEK. */
+    wrapped_dek: text('wrapped_dek').notNull(),
+    kek_id: text('kek_id').notNull(),
+    /** 'active' | 'rotating' | 'retired' | 'revoked' */
+    status: text('status').notNull().default('active'),
+    rotated_at: timestamp('rotated_at', { withTimezone: true }),
+    expires_at: timestamp('expires_at', { withTimezone: true }),
+    created_by: text('created_by'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    key_version_idx: uniqueIndex('encryption_keys_key_version_idx').on(table.key_id, table.version),
+    domain_status_idx: index('encryption_keys_domain_status_idx').on(table.domain, table.status),
+    expires_at_idx: index('encryption_keys_expires_at_idx').on(table.expires_at),
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Audit logging: append-only, hash-chained events
+// ---------------------------------------------------------------------------
+
+export const audit_events = pgTable(
+  'audit_events',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    /** Hash of the previous event in the chain (genesis uses a fixed sentinel). */
+    prev_hash: text('prev_hash').notNull(),
+    /** SHA-256 over the canonical event payload + prev_hash. */
+    hash: text('hash').notNull().unique(),
+    actor_id: text('actor_id'),
+    actor_type: text('actor_type').notNull().default('user'), // 'user' | 'admin' | 'system' | 'api_key'
+    event_type: text('event_type').notNull(),
+    resource_type: text('resource_type'),
+    resource_id: text('resource_id'),
+    action: text('action'),
+    outcome: text('outcome').notNull().default('success'), // 'success' | 'failure' | 'denied'
+    ip_address: text('ip_address'),
+    user_agent: text('user_agent'),
+    metadata: jsonb('metadata').default('{}'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    created_at_idx: index('audit_events_created_at_idx').on(table.created_at),
+    actor_id_idx: index('audit_events_actor_id_idx').on(table.actor_id, table.created_at),
+    event_type_idx: index('audit_events_event_type_idx').on(table.event_type, table.created_at),
+    resource_idx: index('audit_events_resource_idx').on(
+      table.resource_type,
+      table.resource_id,
+      table.created_at,
+    ),
+    hash_idx: uniqueIndex('audit_events_hash_idx').on(table.hash),
+  }),
+);
+
+export type Session = typeof sessions.$inferSelect;
+export type NewSession = typeof sessions.$inferInsert;
+export type RefreshToken = typeof refresh_tokens.$inferSelect;
+export type NewRefreshToken = typeof refresh_tokens.$inferInsert;
+export type MfaFactor = typeof mfa_factors.$inferSelect;
+export type NewMfaFactor = typeof mfa_factors.$inferInsert;
+export type MagicLinkToken = typeof magic_link_tokens.$inferSelect;
+export type NewMagicLinkToken = typeof magic_link_tokens.$inferInsert;
+export type OAuthAccount = typeof oauth_accounts.$inferSelect;
+export type NewOAuthAccount = typeof oauth_accounts.$inferInsert;
+export type WebAuthnCredential = typeof webauthn_credentials.$inferSelect;
+export type NewWebAuthnCredential = typeof webauthn_credentials.$inferInsert;
+export type LoginAttempt = typeof login_attempts.$inferSelect;
+export type NewLoginAttempt = typeof login_attempts.$inferInsert;
+export type AccountLockout = typeof account_lockouts.$inferSelect;
+export type NewAccountLockout = typeof account_lockouts.$inferInsert;
+export type EncryptionKey = typeof encryption_keys.$inferSelect;
+export type NewEncryptionKey = typeof encryption_keys.$inferInsert;
+export type AuditEvent = typeof audit_events.$inferSelect;
+export type NewAuditEvent = typeof audit_events.$inferInsert;

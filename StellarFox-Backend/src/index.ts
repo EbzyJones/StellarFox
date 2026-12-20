@@ -13,6 +13,11 @@ import { initSentry, applySentryRequestHandler } from "./middleware/sentry.middl
 import { rateLimit } from "./middleware/rate-limit.middleware";
 import { requestLogging } from "./middleware/request-logging.middleware";
 import { tracingMiddleware } from "./middleware/tracing.middleware";
+import { securityHeaders, cspReportHandler } from "./middleware/security-headers.middleware";
+import { enforceTls13 } from "./middleware/tls-enforcement.middleware";
+import { initAuditService } from "./services/audit.service";
+import { initSessionStore } from "./services/session-store.service";
+import { startKeyRotationScheduler } from "./services/key-rotation.service";
 import { AppError } from "./utils/AppError";
 import { logger } from "./utils/logger";
 import { pool } from "./config/db";
@@ -48,8 +53,15 @@ setDbAdapter(defaultDbAdapter);
 
 const app = express();
 
+// TLS 1.3 enforcement - reject plaintext/insecure transport before anything else
+app.use(enforceTls13);
+
 // CORS configuration - must be before other middleware
 app.use(createCorsMiddleware());
+
+// Security headers (CSP with per-request nonce, HSTS, X-Frame-Options, etc.)
+// Must run before any response is written so every response is covered.
+app.use(securityHeaders);
 
 // Distributed tracing - must be early so all downstream spans are correlated
 app.use(tracingMiddleware);
@@ -59,6 +71,9 @@ app.use(pinoHttp({ logger }));
 app.use(rateLimit({ windowMs: 60_000, max: 10_000, keyBy: "global" }));
 app.use(express.json());
 app.use(requestLogging);
+
+// CSP violation reporting endpoint (must be reachable without auth)
+app.post("/csp-report", express.json({ type: ["application/csp-report", "application/json"] }), cspReportHandler);
 
 // Setup Swagger/OpenAPI documentation
 if (env.NODE_ENV === 'development' || env.ENABLE_SWAGGER) {
@@ -179,6 +194,10 @@ applySentryRequestHandler(app);
 // Error handler - must be LAST
 app.use(errorMiddleware);
 
+// Initialise audit logging and Redis-backed session store before accepting traffic
+initAuditService({ pool, redis, logger });
+initSessionStore({ redis, logger });
+
 const PORT = env.PORT;
 const server = app.listen(PORT, () => {
   logger.info(`Server running on port ${PORT}`);
@@ -189,6 +208,7 @@ const server = app.listen(PORT, () => {
   startAutoLockCron();
   startProbabilitySnapshotCron();
   startCleanupCron();
+  startKeyRotationScheduler({ pool, logger });
 });
 
 // Startup health check — catch misconfigured env vars or failed connections early

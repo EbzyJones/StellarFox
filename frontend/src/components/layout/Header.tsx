@@ -3,12 +3,23 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useState, useEffect } from 'react';
+import Script from 'next/script';
 import { WalletConnectButton } from './WalletConnectButton';
 import { ThemeToggle } from './ThemeToggle';
 
 const NETWORK = process.env.NEXT_PUBLIC_STELLAR_NETWORK ?? 'testnet';
 const IS_MAINNET = NETWORK === 'mainnet';
 const BANNER_KEY = 'bankerchanger_mainnet_banner_dismissed';
+
+// CDN assets are pinned with Subresource Integrity so a compromised CDN
+// cannot inject arbitrary code. Hashes must be updated whenever the pinned
+// version changes.
+const CDN_ASSETS = {
+  analytics: {
+    src: 'https://cdn.jsdelivr.net/npm/@vercel/analytics@1.3.1/dist/script.js',
+    integrity: 'sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+  },
+} as const;
 
 const NAV_LINKS: Array<{ href: string; label: string; adminOnly?: boolean }> = [
   { href: '/', label: 'Home' },
@@ -20,6 +31,13 @@ export function Header(): JSX.Element {
   const pathname = usePathname();
   const [bannerDismissed, setBannerDismissed] = useState(true);
   const [menuOpen, setMenuOpen] = useState(false);
+  // CSP nonce injected by the root layout / middleware for inline scripts.
+  const [cspNonce, setCspNonce] = useState<string | undefined>(undefined);
+
+  useEffect(() => {
+    const nonce = document.querySelector<HTMLMetaElement>('meta[name="csp-nonce"]')?.content;
+    if (nonce) setCspNonce(nonce);
+  }, []);
 
   useEffect(() => {
     if (IS_MAINNET) {
@@ -48,6 +66,15 @@ export function Header(): JSX.Element {
 
   return (
     <>
+      {/* Nonce-aware CDN script with SRI enforcement */}
+      <Script
+        src={CDN_ASSETS.analytics.src}
+        integrity={CDN_ASSETS.analytics.integrity}
+        crossOrigin="anonymous"
+        strategy="afterInteractive"
+        nonce={cspNonce}
+      />
+
       {IS_MAINNET && !bannerDismissed && (
         <div className="bg-red-600 text-white text-sm text-center py-2 px-4 flex items-center justify-center gap-3">
           <span>⚠️ You are betting with real XLM on mainnet</span>

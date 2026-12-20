@@ -309,3 +309,211 @@ CREATE TABLE IF NOT EXISTS user_notifications (
   read        BOOLEAN     NOT NULL DEFAULT FALSE,
   created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- ============================================================================
+-- Security: authentication, sessions, MFA, key management, audit logging
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS users (
+  id                BIGSERIAL PRIMARY KEY,
+  email             TEXT        NOT NULL,
+  email_verified_at TIMESTAMPTZ,
+  password_hash     TEXT,
+  display_name      TEXT        NOT NULL DEFAULT '',
+  status            TEXT        NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'locked', 'disabled')),
+  failed_login_count INTEGER    NOT NULL DEFAULT 0,
+  locked_until      TIMESTAMPTZ,
+  last_login_at     TIMESTAMPTZ,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_unique_idx ON users (LOWER(email));
+CREATE INDEX IF NOT EXISTS users_status_idx ON users (status);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id                 BIGSERIAL PRIMARY KEY,
+  user_id            BIGINT      NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  session_token_hash TEXT        NOT NULL,
+  refresh_token_hash TEXT,
+  ip_address         INET,
+  user_agent         TEXT        NOT NULL DEFAULT '',
+  device_fingerprint TEXT        NOT NULL DEFAULT '',
+  mfa_verified       BOOLEAN     NOT NULL DEFAULT FALSE,
+  revoked_at         TIMESTAMPTZ,
+  revoked_reason     TEXT,
+  expires_at         TIMESTAMPTZ NOT NULL,
+  last_seen_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT sessions_token_hash_unique UNIQUE (session_token_hash)
+);
+
+CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON sessions (user_id, expires_at);
+CREATE INDEX IF NOT EXISTS sessions_active_idx ON sessions (user_id)
+  WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS sessions_expires_at_idx ON sessions (expires_at);
+
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+  id            BIGSERIAL PRIMARY KEY,
+  session_id    BIGINT      NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  user_id       BIGINT      NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash    TEXT        NOT NULL,
+  parent_id     BIGINT      REFERENCES refresh_tokens(id) ON DELETE SET NULL,
+  rotated_at    TIMESTAMPTZ,
+  revoked_at    TIMESTAMPTZ,
+  expires_at    TIMESTAMPTZ NOT NULL,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT refresh_tokens_token_hash_unique UNIQUE (token_hash)
+);
+
+CREATE INDEX IF NOT EXISTS refresh_tokens_session_id_idx ON refresh_tokens (session_id);
+CREATE INDEX IF NOT EXISTS refresh_tokens_user_id_idx ON refresh_tokens (user_id, expires_at);
+CREATE INDEX IF NOT EXISTS refresh_tokens_active_idx ON refresh_tokens (user_id)
+  WHERE revoked_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS mfa_factors (
+  id            BIGSERIAL PRIMARY KEY,
+  user_id       BIGINT      NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  factor_type   TEXT        NOT NULL CHECK (factor_type IN ('totp', 'sms', 'email')),
+  secret_enc    TEXT        NOT NULL,
+  destination   TEXT        NOT NULL DEFAULT '',
+  verified_at   TIMESTAMPTZ,
+  disabled_at   TIMESTAMPTZ,
+  last_used_at  TIMESTAMPTZ,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS mfa_factors_user_id_idx ON mfa_factors (user_id)
+  WHERE disabled_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS mfa_factors_user_type_unique_idx
+  ON mfa_factors (user_id, factor_type)
+  WHERE disabled_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS magic_link_tokens (
+  id          BIGSERIAL PRIMARY KEY,
+  user_id     BIGINT      REFERENCES users(id) ON DELETE CASCADE,
+  email       TEXT        NOT NULL,
+  token_hash  TEXT        NOT NULL,
+  ip_address  INET,
+  consumed_at TIMESTAMPTZ,
+  expires_at  TIMESTAMPTZ NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT magic_link_tokens_token_hash_unique UNIQUE (token_hash)
+);
+
+CREATE INDEX IF NOT EXISTS magic_link_tokens_email_idx ON magic_link_tokens (LOWER(email), expires_at);
+CREATE INDEX IF NOT EXISTS magic_link_tokens_expires_at_idx ON magic_link_tokens (expires_at);
+
+CREATE TABLE IF NOT EXISTS oauth_accounts (
+  id                BIGSERIAL PRIMARY KEY,
+  user_id           BIGINT      NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider          TEXT        NOT NULL,
+  provider_user_id  TEXT        NOT NULL,
+  email             TEXT        NOT NULL DEFAULT '',
+  access_token_enc  TEXT,
+  refresh_token_enc TEXT,
+  token_expires_at  TIMESTAMPTZ,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT oauth_accounts_provider_user_unique UNIQUE (provider, provider_user_id)
+);
+
+CREATE INDEX IF NOT EXISTS oauth_accounts_user_id_idx ON oauth_accounts (user_id);
+
+CREATE TABLE IF NOT EXISTS webauthn_credentials (
+  id             BIGSERIAL PRIMARY KEY,
+  user_id        BIGINT      NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  credential_id  TEXT        NOT NULL,
+  public_key     TEXT        NOT NULL,
+  sign_count     BIGINT      NOT NULL DEFAULT 0,
+  transports     TEXT[]      NOT NULL DEFAULT '{}',
+  aaguid         TEXT        NOT NULL DEFAULT '',
+  name           TEXT        NOT NULL DEFAULT '',
+  last_used_at   TIMESTAMPTZ,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT webauthn_credentials_credential_id_unique UNIQUE (credential_id)
+);
+
+CREATE INDEX IF NOT EXISTS webauthn_credentials_user_id_idx ON webauthn_credentials (user_id);
+
+CREATE TABLE IF NOT EXISTS login_attempts (
+  id           BIGSERIAL PRIMARY KEY,
+  email        TEXT        NOT NULL DEFAULT '',
+  user_id      BIGINT      REFERENCES users(id) ON DELETE SET NULL,
+  ip_address   INET,
+  user_agent   TEXT        NOT NULL DEFAULT '',
+  success      BOOLEAN     NOT NULL DEFAULT FALSE,
+  failure_reason TEXT      NOT NULL DEFAULT '',
+  attempted_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE INDEX IF NOT EXISTS login_attempts_email_idx ON login_attempts (LOWER(email), attempted_at DESC);
+CREATE INDEX IF NOT EXISTS login_attempts_ip_idx ON login_attempts (ip_address, attempted_at DESC);
+CREATE INDEX IF NOT EXISTS login_attempts_user_id_idx ON login_attempts (user_id, attempted_at DESC);
+
+CREATE TABLE IF NOT EXISTS encryption_keys (
+  id              BIGSERIAL PRIMARY KEY,
+  key_id          TEXT        NOT NULL,
+  key_type        TEXT        NOT NULL CHECK (key_type IN ('KEK', 'DEK')),
+  algorithm       TEXT        NOT NULL DEFAULT 'AES-256-GCM',
+  wrapped_key     TEXT        NOT NULL,
+  kek_id          TEXT,
+  version         INTEGER     NOT NULL DEFAULT 1,
+  status          TEXT        NOT NULL DEFAULT 'active'
+                  CHECK (status IN ('active', 'rotating', 'retired', 'revoked')),
+  hsm_key_ref     TEXT,
+  rotated_from_id BIGINT      REFERENCES encryption_keys(id) ON DELETE SET NULL,
+  activated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  rotated_at      TIMESTAMPTZ,
+  retired_at      TIMESTAMPTZ,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT encryption_keys_key_id_version_unique UNIQUE (key_id, version)
+);
+
+CREATE INDEX IF NOT EXISTS encryption_keys_status_idx ON encryption_keys (status);
+CREATE INDEX IF NOT EXISTS encryption_keys_kek_id_idx ON encryption_keys (kek_id);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+  id              BIGSERIAL PRIMARY KEY,
+  event_type      TEXT        NOT NULL,
+  category        TEXT        NOT NULL DEFAULT 'general',
+  actor_id        TEXT,
+  actor_type      TEXT        NOT NULL DEFAULT 'user',
+  target_type     TEXT        NOT NULL DEFAULT '',
+  target_id       TEXT        NOT NULL DEFAULT '',
+  action          TEXT        NOT NULL DEFAULT '',
+  outcome         TEXT        NOT NULL DEFAULT 'success',
+  ip_address      INET,
+  user_agent      TEXT        NOT NULL DEFAULT '',
+  request_id      TEXT        NOT NULL DEFAULT '',
+  metadata        JSONB       NOT NULL DEFAULT '{}',
+  previous_hash   TEXT,
+  event_hash      TEXT        NOT NULL,
+  occurred_at     TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE INDEX IF NOT EXISTS audit_events_occurred_at_idx ON audit_events (occurred_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS audit_events_event_type_idx ON audit_events (event_type, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS audit_events_actor_idx ON audit_events (actor_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS audit_events_target_idx ON audit_events (target_type, target_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS audit_events_metadata_idx ON audit_events USING GIN (metadata);
+
+CREATE OR REPLACE FUNCTION reject_audit_event_mutation() RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  RAISE EXCEPTION 'audit_events is append-only'
+    USING ERRCODE = '55000';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS audit_events_reject_mutation ON audit_events;
+CREATE TRIGGER audit_events_reject_mutation
+  BEFORE UPDATE OR DELETE ON audit_events
+  FOR EACH ROW EXECUTE FUNCTION reject_audit_event_mutation();
+DROP TRIGGER IF EXISTS audit_events_reject_truncate ON audit_events;
+CREATE TRIGGER audit_events_reject_truncate
+  BEFORE TRUNCATE ON audit_events
+  FOR EACH STATEMENT EXECUTE FUNCTION reject_audit_event_mutation();
+REVOKE UPDATE, DELETE, TRUNCATE ON audit_events FROM PUBLIC;

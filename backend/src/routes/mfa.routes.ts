@@ -6,10 +6,12 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import * as mfaService from '../services/mfa.service';
+import * as authService from '../services/auth.service';
 import { AppError } from '../utils/AppError';
 import { requireAuth } from '../middleware/auth.middleware';
 import { validateBody } from '../api/middleware/validate';
 import { logger } from '../utils/logger';
+import { auditService } from '../services/audit.service';
 
 const router = Router();
 
@@ -17,6 +19,7 @@ const router = Router();
 const registerMFASchema = z.object({
   type: z.enum(['totp', 'sms', 'email', 'biometric']),
   metadata: z.record(z.any()).optional(),
+  phoneNumber: z.string().min(5).max(32).optional(),
 });
 
 const verifyMFASchema = z.object({
@@ -27,6 +30,39 @@ const verifyMFASchema = z.object({
 const disableMFASchema = z.object({
   credentialId: z.string().min(1),
 });
+
+const regenerateBackupCodesSchema = z.object({
+  code: z.string().min(4).max(10),
+});
+
+/**
+ * Emit an audit event for every MFA operation.
+ * Failures to write the audit log must never break the request path,
+ * but they are surfaced to the logger for alerting.
+ */
+async function recordMfaAudit(
+  req: Request,
+  action: string,
+  outcome: 'success' | 'failure',
+  details: Record<string, unknown> = {},
+): Promise<void> {
+  try {
+    await auditService.log({
+      category: 'authentication',
+      action: `mfa.${action}`,
+      outcome,
+      actorId: (req as any).userId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent'),
+      metadata: details,
+    });
+  } catch (auditError) {
+    logger.error('Failed to write MFA audit event', {
+      action,
+      error: auditError instanceof Error ? auditError.message : String(auditError),
+    });
+  }
+}
 
 /**
  * @swagger
@@ -46,31 +82,44 @@ router.post(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const userId = (req as any).userId;
-      const { type, metadata } = req.body;
+      const { type, metadata, phoneNumber } = req.body;
 
-      let credential = '';
-      if (type === 'totp') {
-        // Generate TOTP secret
-        const { secret, qrCode } = await generateTOTPSecret();
-        credential = secret;
-        res.json({ credentialId: '', secret, qrCode });
-        return;
-      } else if (type === 'email') {
-        // Email verification is implicit
-        credential = (req as any).email;
-      } else if (type === 'sms') {
-        // SMS requires phone number from request or user profile
-        credential = req.body.phoneNumber || '';
+      if (type === 'biometric') {
+        throw new AppError(
+          'Biometric factors must be enrolled through the WebAuthn endpoints',
+          400,
+        );
       }
 
-      const mfaCred = await mfaService.registerMFACredential(userId, type, credential, metadata);
+      if (type === 'sms' && !phoneNumber) {
+        throw new AppError('phoneNumber is required for SMS MFA enrollment', 400);
+      }
 
-      res.json({
-        credentialId: mfaCred.id,
+      // Delegate to the unified auth service MFA providers
+      const enrollment = await authService.enrollMfaFactor(userId, {
         type,
-        message: 'MFA credential registered. Complete verification to enable.',
+        phoneNumber,
+        email: (req as any).email,
+        metadata,
+      });
+
+      await recordMfaAudit(req, 'enroll', 'success', {
+        factorType: type,
+        credentialId: enrollment.credentialId,
+      });
+
+      res.status(201).json({
+        credentialId: enrollment.credentialId,
+        type,
+        secret: enrollment.secret,
+        qrCode: enrollment.qrCode,
+        message: 'MFA factor enrolled. Complete verification to enable.',
       });
     } catch (error) {
+      await recordMfaAudit(req, 'enroll', 'failure', {
+        factorType: req.body?.type,
+        reason: error instanceof Error ? error.message : 'unknown',
+      });
       next(error);
     }
   },
@@ -89,14 +138,50 @@ router.post(
       const userId = (req as any).userId;
       const { credentialId, code } = req.body;
 
-      const result = await mfaService.verifyMFACredential(userId, credentialId, code);
+      const result = await authService.verifyMfaFactor(userId, credentialId, code);
+
+      if (!result.verified) {
+        await recordMfaAudit(req, 'verify', 'failure', { credentialId });
+        throw new AppError('Invalid MFA verification code', 401);
+      }
+
+      await recordMfaAudit(req, 'verify', 'success', { credentialId });
 
       res.json({
-        verified: result.verified,
+        verified: true,
         backupCodes: result.backupCodes,
         message: 'MFA credential verified and enabled',
       });
     } catch (error) {
+      next(error);
+    }
+  },
+);
+
+/**
+ * POST /mfa/backup-codes/regenerate
+ * Regenerate backup codes (requires a valid MFA code)
+ */
+router.post(
+  '/backup-codes/regenerate',
+  requireAuth,
+  validateBody(regenerateBackupCodesSchema),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const userId = (req as any).userId;
+      const { code } = req.body;
+
+      const backupCodes = await authService.regenerateMfaBackupCodes(userId, code);
+
+      await recordMfaAudit(req, 'backup_codes.regenerate', 'success', {
+        count: backupCodes.length,
+      });
+
+      res.json({ backupCodes });
+    } catch (error) {
+      await recordMfaAudit(req, 'backup_codes.regenerate', 'failure', {
+        reason: error instanceof Error ? error.message : 'unknown',
+      });
       next(error);
     }
   },
@@ -115,10 +200,16 @@ router.post(
       const userId = (req as any).userId;
       const { credentialId } = req.body;
 
-      await mfaService.disableMFACredential(userId, credentialId);
+      await authService.removeMfaFactor(userId, credentialId);
+
+      await recordMfaAudit(req, 'remove', 'success', { credentialId });
 
       res.json({ message: 'MFA credential disabled' });
     } catch (error) {
+      await recordMfaAudit(req, 'remove', 'failure', {
+        credentialId: req.body?.credentialId,
+        reason: error instanceof Error ? error.message : 'unknown',
+      });
       next(error);
     }
   },
@@ -173,17 +264,5 @@ router.get(
     }
   },
 );
-
-/**
- * Generate TOTP secret (helper)
- * In production, use otpauth library
- */
-async function generateTOTPSecret(): Promise<{ secret: string; qrCode: string }> {
-  // This is a placeholder - in production use otpauth.TOTP
-  const secret = Math.random().toString(36).substring(2, 15);
-  const qrCode = `data:image/svg+xml,%3Csvg%3E%3C/svg%3E`; // Placeholder
-
-  return { secret, qrCode };
-}
 
 export default router;

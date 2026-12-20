@@ -1,7 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { AppError } from '../utils/AppError';
-import { flagDispute, investigateDispute, cancelMarket, resolveDispute, listDisputes, processRefunds, bulkPause, bulkCancel, bulkUpdate } from '../api/controllers/AdminController';
-import { flagDispute, investigateDispute, cancelMarket, resolveDispute, listDisputes, processRefunds, bulkPause, bulkCancel, deleteMarket } from '../api/controllers/AdminController';
+import { flagDispute, investigateDispute, cancelMarket, resolveDispute, listDisputes, processRefunds, bulkPause, bulkCancel, bulkUpdate, deleteMarket } from '../api/controllers/AdminController';
 import {
   logExportAudit,
   streamUsersExport,
@@ -12,8 +11,42 @@ import {
 import { sendExportReadyEmail } from '../services/email.service';
 import { flushOracleWhitelistCache } from '../oracle/OracleService';
 import { requireAdmin } from '../middleware/requireAdminJwt.middleware';
+import { auditService } from '../services/audit.service';
+import { AuditAction, AuditCategory, AuditOutcome } from '../types/audit.types';
 
 const router = Router();
+
+/**
+ * Emit an immutable audit event for an admin action. Never throws so that
+ * audit failures cannot break the underlying admin operation.
+ */
+async function recordAdminAudit(
+  req: Request,
+  action: AuditAction,
+  resourceType: string,
+  resourceId: string | undefined,
+  metadata: Record<string, unknown> = {},
+  outcome: AuditOutcome = AuditOutcome.SUCCESS,
+): Promise<void> {
+  try {
+    const actorId = (req as unknown as Record<string, unknown>).userId as string | undefined;
+    await auditService.log({
+      category: AuditCategory.ADMIN_ACTION,
+      action,
+      outcome,
+      actorId: actorId ?? 'unknown',
+      actorType: 'admin',
+      resourceType,
+      resourceId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent'),
+      requestId: (req as unknown as Record<string, unknown>).requestId as string | undefined,
+      metadata,
+    });
+  } catch {
+    // Audit logging must never break the request path.
+  }
+}
 
 /**
  * @swagger
@@ -37,7 +70,15 @@ const router = Router();
  *       404:
  *         description: Market not found
  */
-router.delete('/markets/:market_id', requireAdmin, deleteMarket);
+router.delete('/markets/:market_id', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    await recordAdminAudit(req, AuditAction.MARKET_DELETE, 'market', req.params.market_id);
+    await deleteMarket(req, res);
+  } catch (err) {
+    await recordAdminAudit(req, AuditAction.MARKET_DELETE, 'market', req.params.market_id, { error: (err as Error).message }, AuditOutcome.FAILURE);
+    next(err);
+  }
+});
 
 /**
  * @swagger
@@ -62,6 +103,7 @@ router.delete('/markets/:market_id', requireAdmin, deleteMarket);
  */
 router.get('/disputes', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    await recordAdminAudit(req, AuditAction.DISPUTE_LIST, 'dispute', undefined, { query: req.query });
     await listDisputes(req, res);
   } catch (err) {
     next(err);
@@ -90,8 +132,10 @@ router.get('/disputes', requireAdmin, async (req: Request, res: Response, next: 
  */
 router.post('/dispute/:market_id', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    await recordAdminAudit(req, AuditAction.DISPUTE_FLAG, 'market', req.params.market_id);
     await flagDispute(req, res);
   } catch (err) {
+    await recordAdminAudit(req, AuditAction.DISPUTE_FLAG, 'market', req.params.market_id, { error: (err as Error).message }, AuditOutcome.FAILURE);
     next(err);
   }
 });
@@ -118,8 +162,10 @@ router.post('/dispute/:market_id', requireAdmin, async (req: Request, res: Respo
  */
 router.post('/dispute/:market_id/investigate', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    await recordAdminAudit(req, AuditAction.DISPUTE_INVESTIGATE, 'market', req.params.market_id);
     await investigateDispute(req, res);
   } catch (err) {
+    await recordAdminAudit(req, AuditAction.DISPUTE_INVESTIGATE, 'market', req.params.market_id, { error: (err as Error).message }, AuditOutcome.FAILURE);
     next(err);
   }
 });
@@ -146,8 +192,10 @@ router.post('/dispute/:market_id/investigate', requireAdmin, async (req: Request
  */
 router.post('/cancel/:market_id/refunds', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    await recordAdminAudit(req, AuditAction.MARKET_REFUNDS_PROCESS, 'market', req.params.market_id);
     await processRefunds(req, res);
   } catch (err) {
+    await recordAdminAudit(req, AuditAction.MARKET_REFUNDS_PROCESS, 'market', req.params.market_id, { error: (err as Error).message }, AuditOutcome.FAILURE);
     next(err);
   }
 });
@@ -188,8 +236,11 @@ router.post('/cancel/:market_id/refunds', requireAdmin, async (req: Request, res
  */
 router.post('/resolve-dispute/:market_id', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const { action, newWinningOutcome } = (req.body ?? {}) as { action?: string; newWinningOutcome?: number };
+    await recordAdminAudit(req, AuditAction.DISPUTE_RESOLVE, 'market', req.params.market_id, { action, newWinningOutcome });
     await resolveDispute(req, res);
   } catch (err) {
+    await recordAdminAudit(req, AuditAction.DISPUTE_RESOLVE, 'market', req.params.market_id, { error: (err as Error).message }, AuditOutcome.FAILURE);
     next(err);
   }
 });
@@ -216,8 +267,10 @@ router.post('/resolve-dispute/:market_id', requireAdmin, async (req: Request, re
  */
 router.post('/cancel/:market_id', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    await recordAdminAudit(req, AuditAction.MARKET_CANCEL, 'market', req.params.market_id);
     await cancelMarket(req, res);
   } catch (err) {
+    await recordAdminAudit(req, AuditAction.MARKET_CANCEL, 'market', req.params.market_id, { error: (err as Error).message }, AuditOutcome.FAILURE);
     next(err);
   }
 });
@@ -249,7 +302,14 @@ router.post('/cancel/:market_id', requireAdmin, async (req: Request, res: Respon
  *         description: Unauthorized
  */
 router.post('/markets/bulk-pause', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
-  try { await bulkPause(req, res); } catch (err) { next(err); }
+  try {
+    const { marketIds } = (req.body ?? {}) as { marketIds?: string[] };
+    await recordAdminAudit(req, AuditAction.MARKET_BULK_PAUSE, 'market', undefined, { marketIds });
+    await bulkPause(req, res);
+  } catch (err) {
+    await recordAdminAudit(req, AuditAction.MARKET_BULK_PAUSE, 'market', undefined, { error: (err as Error).message }, AuditOutcome.FAILURE);
+    next(err);
+  }
 });
 
 /**
@@ -279,7 +339,14 @@ router.post('/markets/bulk-pause', requireAdmin, async (req: Request, res: Respo
  *         description: Unauthorized
  */
 router.post('/markets/bulk-cancel', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
-  try { await bulkCancel(req, res); } catch (err) { next(err); }
+  try {
+    const { marketIds } = (req.body ?? {}) as { marketIds?: string[] };
+    await recordAdminAudit(req, AuditAction.MARKET_BULK_CANCEL, 'market', undefined, { marketIds });
+    await bulkCancel(req, res);
+  } catch (err) {
+    await recordAdminAudit(req, AuditAction.MARKET_BULK_CANCEL, 'market', undefined, { error: (err as Error).message }, AuditOutcome.FAILURE);
+    next(err);
+  }
 });
 
 /**
@@ -356,7 +423,16 @@ router.post('/markets/bulk-cancel', requireAdmin, async (req: Request, res: Resp
  *         description: Validation error
  */
 router.post('/markets/bulk-update', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
-  try { await bulkUpdate(req, res); } catch (err) { next(err); }
+  try {
+    const { updates } = (req.body ?? {}) as { updates?: Array<{ market_id?: string }> };
+    await recordAdminAudit(req, AuditAction.MARKET_BULK_UPDATE, 'market', undefined, {
+      marketIds: Array.isArray(updates) ? updates.map((u) => u.market_id) : undefined,
+    });
+    await bulkUpdate(req, res);
+  } catch (err) {
+    await recordAdminAudit(req, AuditAction.MARKET_BULK_UPDATE, 'market', undefined, { error: (err as Error).message }, AuditOutcome.FAILURE);
+    next(err);
+  }
 });
 
 /**
@@ -381,6 +457,7 @@ router.get('/export/users', requireAdmin, async (req: Request, res: Response, ne
   try {
     const adminId = (req as unknown as Record<string, unknown>).userId as string;
     await logExportAudit(adminId, 'users');
+    await recordAdminAudit(req, AuditAction.DATA_EXPORT, 'export', 'users');
     await streamUsersExport(res);
   } catch (err) {
     next(err);
@@ -421,6 +498,7 @@ router.get('/export/trades', requireAdmin, async (req: Request, res: Response, n
     const adminId = (req as unknown as Record<string, unknown>).userId as string;
     const { from, to } = req.query as { from?: string; to?: string };
     await logExportAudit(adminId, 'trades', { from, to });
+    await recordAdminAudit(req, AuditAction.DATA_EXPORT, 'export', 'trades', { from, to });
     await streamTradesExport(res, from, to);
   } catch (err) {
     next(err);
@@ -449,6 +527,7 @@ router.get('/export/treasury', requireAdmin, async (req: Request, res: Response,
   try {
     const adminId = (req as unknown as Record<string, unknown>).userId as string;
     await logExportAudit(adminId, 'treasury');
+    await recordAdminAudit(req, AuditAction.DATA_EXPORT, 'export', 'treasury');
     await streamTreasuryExport(res);
   } catch (err) {
     next(err);
@@ -500,6 +579,7 @@ router.post('/export/request', requireAdmin, async (req: Request, res: Response,
     if (type !== 'trades') throw new AppError(400, 'type must be "trades"');
 
     await logExportAudit(adminId, `async:${type}`, { from, to, email });
+    await recordAdminAudit(req, AuditAction.DATA_EXPORT, 'export', `async:${type}`, { from, to, email });
 
     // Respond immediately; build + send in background
     res.status(202).json({ message: 'Export queued. You will receive an email when ready.' });
@@ -541,10 +621,153 @@ router.post('/export/request', requireAdmin, async (req: Request, res: Response,
  *       500:
  *         description: Redis error
  */
-router.post('/oracle/refresh-whitelist', requireAdmin, async (_req: Request, res: Response, next: NextFunction) => {
+router.post('/oracle/refresh-whitelist', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    await recordAdminAudit(req, AuditAction.POLICY_CHANGE, 'oracle_whitelist', 'cache');
     await flushOracleWhitelistCache();
     res.json({ message: 'Oracle whitelist cache flushed. New whitelist will be loaded on next verification.' });
+  } catch (err) {
+    await recordAdminAudit(req, AuditAction.POLICY_CHANGE, 'oracle_whitelist', 'cache', { error: (err as Error).message }, AuditOutcome.FAILURE);
+    next(err);
+  }
+});
+
+/**
+ * @swagger
+ * /admin/audit-logs:
+ *   get:
+ *     summary: Query immutable audit logs (admin only)
+ *     description: >
+ *       Supports filtering by category, action, actor, resource, outcome and
+ *       time range, with cursor/offset pagination. Backed by the audit query
+ *       service which is indexed for sub-second queries over a one-year window.
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: category
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: action
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: actorId
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: resourceType
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: resourceId
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: outcome
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: from
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *       - in: query
+ *         name: to
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *       - in: query
+ *         name: limit
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 200
+ *       - in: query
+ *         name: offset
+ *         schema:
+ *           type: integer
+ *           minimum: 0
+ *     responses:
+ *       200:
+ *         description: Paginated audit log entries
+ *       400:
+ *         description: Invalid query parameters
+ *       401:
+ *         description: Unauthorized
+ */
+router.get('/audit-logs', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const q = req.query as Record<string, string | undefined>;
+    const limitRaw = q.limit !== undefined ? Number(q.limit) : 50;
+    const offsetRaw = q.offset !== undefined ? Number(q.offset) : 0;
+
+    if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 200) {
+      throw new AppError(400, 'limit must be an integer between 1 and 200');
+    }
+    if (!Number.isInteger(offsetRaw) || offsetRaw < 0) {
+      throw new AppError(400, 'offset must be a non-negative integer');
+    }
+
+    const from = q.from ? new Date(q.from) : undefined;
+    const to = q.to ? new Date(q.to) : undefined;
+    if (from && Number.isNaN(from.getTime())) throw new AppError(400, 'from must be a valid ISO date');
+    if (to && Number.isNaN(to.getTime())) throw new AppError(400, 'to must be a valid ISO date');
+
+    const result = await auditService.query({
+      category: q.category as AuditCategory | undefined,
+      action: q.action as AuditAction | undefined,
+      actorId: q.actorId,
+      resourceType: q.resourceType,
+      resourceId: q.resourceId,
+      outcome: q.outcome as AuditOutcome | undefined,
+      from,
+      to,
+      limit: limitRaw,
+      offset: offsetRaw,
+    });
+
+    res.json({
+      entries: result.entries,
+      total: result.total,
+      limit: limitRaw,
+      offset: offsetRaw,
+      hasMore: offsetRaw + result.entries.length < result.total,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * @swagger
+ * /admin/audit-logs/{id}:
+ *   get:
+ *     summary: Fetch a single audit log entry by id (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: Audit log entry
+ *       401:
+ *         description: Unauthorized
+ *       404:
+ *         description: Entry not found
+ */
+router.get('/audit-logs/:id', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const entry = await auditService.getById(req.params.id);
+    if (!entry) throw new AppError(404, 'Audit log entry not found');
+    res.json(entry);
   } catch (err) {
     next(err);
   }

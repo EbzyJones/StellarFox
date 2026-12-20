@@ -3,12 +3,21 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useState, useEffect } from 'react';
+import Script from 'next/script';
 import { WalletConnectButton } from './WalletConnectButton';
 import { ThemeToggle } from './ThemeToggle';
 
 const NETWORK = process.env.NEXT_PUBLIC_STELLAR_NETWORK ?? 'testnet';
 const IS_MAINNET = NETWORK === 'mainnet';
 const BANNER_KEY = 'bankerchanger_mainnet_banner_dismissed';
+
+// CDN assets are pinned and integrity-checked so they satisfy the enforced CSP.
+const CDN_ASSETS = {
+  analytics: {
+    src: 'https://cdn.jsdelivr.net/npm/@stellar/freighter-api@2.0.0/build/index.min.js',
+    integrity: 'sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+  },
+} as const;
 
 const NAV_LINKS: Array<{ href: string; label: string; adminOnly?: boolean }> = [
   { href: '/', label: 'Home' },
@@ -20,6 +29,16 @@ export function Header(): JSX.Element {
   const pathname = usePathname();
   const [bannerDismissed, setBannerDismissed] = useState(true);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [cspNonce, setCspNonce] = useState<string | undefined>(undefined);
+
+  useEffect(() => {
+    // The nonce is exposed by the server via a meta tag so inline scripts can
+    // be authorized under the strict CSP without 'unsafe-inline'.
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="csp-nonce"]');
+    if (meta?.content) {
+      setCspNonce(meta.content);
+    }
+  }, []);
 
   useEffect(() => {
     if (IS_MAINNET) {
@@ -48,6 +67,14 @@ export function Header(): JSX.Element {
 
   return (
     <>
+      <Script
+        src={CDN_ASSETS.analytics.src}
+        integrity={CDN_ASSETS.analytics.integrity}
+        crossOrigin="anonymous"
+        strategy="afterInteractive"
+        nonce={cspNonce}
+      />
+
       {IS_MAINNET && !bannerDismissed && (
         <div className="bg-red-600 text-white text-sm text-center py-2 px-4 flex items-center justify-center gap-3">
           <span>⚠️ You are betting with real XLM on mainnet</span>

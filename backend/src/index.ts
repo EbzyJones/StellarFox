@@ -15,6 +15,11 @@ import { rateLimit } from "./middleware/rate-limit.middleware";
 import { requestLogging } from "./middleware/request-logging.middleware";
 import { httpMetrics, slowRequestLogger, requestTimeout } from "./middleware/performance.middleware";
 import { requestIdMiddleware } from "./middleware/requestId.middleware";
+import { securityHeaders } from "./middleware/securityHeaders.middleware";
+import { cspReportRouter } from "./routes/cspReport.routes";
+import { startKeyRotationScheduler } from "./services/keyRotation.service";
+import { auditService } from "./services/audit.service";
+import { initSessionStore } from "./services/sessionStore.service";
 import { AppError } from "./utils/AppError";
 import { logger } from "./utils/logger";
 import { pool } from "./config/db";
@@ -88,6 +93,10 @@ poolMonitor.start();
 
 const app = express();
 
+// Security headers must be applied before any response is written so that
+// every route (including errors and static assets) carries CSP/HSTS/etc.
+app.use(securityHeaders());
+
 // CORS configuration - must be before other middleware
 app.use(createCorsMiddleware());
 app.use(compression());
@@ -99,6 +108,9 @@ app.use(requestIdMiddleware);
 app.use(pinoHttp({ logger, genReqId: (req) => (req as any).requestId }));
 app.use(express.json());
 app.use(requestLogging);
+
+// CSP violation reporting endpoint (no auth, rate-limited by the global limiter)
+app.use("/api/csp-report", cspReportRouter);
 
 // Performance monitoring — mount early so timers capture full handler duration.
 // httpMetrics:       Prometheus histogram + counter per route/method/status.
@@ -276,6 +288,8 @@ const server = app.listen(PORT, () => {
   startAutoLockCron();
   startProbabilitySnapshotCron();
   startCleanupCron();
+  // 90-day KEK/DEK rotation scheduler (issue #537)
+  startKeyRotationScheduler();
   // Start the BullMQ workers + metrics + (opt-in) scheduler. Non-blocking and
   // never throws — a Redis blip must not prevent the API from serving traffic.
   void initJobQueues();
@@ -285,6 +299,20 @@ const server = app.listen(PORT, () => {
 // Startup health check — catch misconfigured env vars or failed connections early
 (async function startupHealthCheck() {
   const results: string[] = [];
+  try {
+    await auditService.init();
+    results.push("audit: ok");
+  } catch (err) {
+    logger.error({ err }, "Startup health check FAILED — audit service unavailable");
+    results.push("audit: FAILED");
+  }
+  try {
+    await initSessionStore();
+    results.push("sessions: ok");
+  } catch (err) {
+    logger.error({ err }, "Startup health check FAILED — session store unavailable");
+    results.push("sessions: FAILED");
+  }
   try {
     await pool.query("SELECT 1");
     results.push("db: ok");
@@ -303,6 +331,16 @@ const server = app.listen(PORT, () => {
 })();
 
 initActivityFeed(server);
+
+// Enforce TLS 1.3 on the HTTPS server when TLS termination is handled in-process.
+if (process.env.TLS_ENABLED === "true") {
+  server.on("secureConnection", (socket: any) => {
+    if (socket.getProtocol && socket.getProtocol() !== "TLSv1.3") {
+      logger.warn({ protocol: socket.getProtocol() }, "Rejecting non-TLS 1.3 connection");
+      socket.destroy();
+    }
+  });
+}
 
 // Bridge engagement leaderboard rank changes onto the WebSocket layer so
 // subscribed clients get real-time rank updates (issues #516, #517).
