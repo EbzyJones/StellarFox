@@ -10,6 +10,19 @@ import {
   systemDiagnosticsQuery,
   componentStatusParam,
 } from '../schemas/endpointGroups.schemas';
+import {
+  traceSearchQuery,
+  traceIdParam,
+  dependencyGraphQuery,
+  latencyAnalysisQuery,
+  errorCorrelationQuery,
+  logSearchQuery,
+  metricQuery,
+  metricRollupQuery,
+} from '../schemas/observability.schemas';
+import { tracingService } from '../services/observability/tracing.service';
+import { loggingService } from '../services/observability/logging.service';
+import { metricsService } from '../services/observability/metrics.service';
 
 const router = Router();
 
@@ -301,6 +314,371 @@ router.get(
       }
 
       res.json(diagnostics);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+/**
+ * @swagger
+ * /api/v1/health/traces:
+ *   get:
+ *     summary: Search distributed traces
+ *     tags: [SystemHealth]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: service
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: status
+ *         schema:
+ *           type: string
+ *           enum: [ok, error]
+ *       - in: query
+ *         name: minDurationMs
+ *         schema:
+ *           type: number
+ *       - in: query
+ *         name: from
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *       - in: query
+ *         name: to
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *       - in: query
+ *         name: limit
+ *         schema:
+ *           type: integer
+ *           default: 50
+ *     responses:
+ *       200:
+ *         description: Matching traces
+ */
+router.get(
+  '/traces',
+  requireAuth,
+  validate(traceSearchQuery, 'query'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await tracingService.searchTraces(req.query as any);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+/**
+ * @swagger
+ * /api/v1/health/traces/{traceId}:
+ *   get:
+ *     summary: Get a trace and its spans by ID
+ *     tags: [SystemHealth]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: traceId
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: Trace detail
+ *       404:
+ *         description: Trace not found
+ */
+router.get(
+  '/traces/:traceId',
+  requireAuth,
+  validate(traceIdParam, 'params'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const trace = await tracingService.getTraceById(req.params.traceId);
+      if (!trace) {
+        throw new AppError('Trace not found', 404);
+      }
+      res.json(trace);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+/**
+ * @swagger
+ * /api/v1/health/dependencies:
+ *   get:
+ *     summary: Service dependency graph
+ *     tags: [SystemHealth]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: from
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *       - in: query
+ *         name: to
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *     responses:
+ *       200:
+ *         description: Dependency graph
+ */
+router.get(
+  '/dependencies',
+  requireAuth,
+  validate(dependencyGraphQuery, 'query'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const graph = await tracingService.getDependencyGraph(req.query as any);
+      res.json(graph);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+/**
+ * @swagger
+ * /api/v1/health/latency:
+ *   get:
+ *     summary: Latency analysis across services
+ *     tags: [SystemHealth]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: service
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: from
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *       - in: query
+ *         name: to
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *     responses:
+ *       200:
+ *         description: Latency analysis
+ */
+router.get(
+  '/latency',
+  requireAuth,
+  validate(latencyAnalysisQuery, 'query'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const analysis = await tracingService.getLatencyAnalysis(req.query as any);
+      res.json(analysis);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+/**
+ * @swagger
+ * /api/v1/health/errors/correlation:
+ *   get:
+ *     summary: Correlate errors across traces and logs
+ *     tags: [SystemHealth]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: service
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: from
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *       - in: query
+ *         name: to
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *     responses:
+ *       200:
+ *         description: Error correlation report
+ */
+router.get(
+  '/errors/correlation',
+  requireAuth,
+  validate(errorCorrelationQuery, 'query'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const report = await tracingService.correlateErrors(req.query as any);
+      res.json(report);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+/**
+ * @swagger
+ * /api/v1/health/logs:
+ *   get:
+ *     summary: Full-text search of aggregated logs
+ *     tags: [SystemHealth]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: q
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: environment
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: level
+ *         schema:
+ *           type: string
+ *           enum: [debug, info, warn, error, fatal]
+ *       - in: query
+ *         name: from
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *       - in: query
+ *         name: to
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *       - in: query
+ *         name: limit
+ *         schema:
+ *           type: integer
+ *           default: 100
+ *     responses:
+ *       200:
+ *         description: Matching log entries
+ */
+router.get(
+  '/logs',
+  requireAuth,
+  validate(logSearchQuery, 'query'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await loggingService.searchLogs(req.query as any);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+/**
+ * @swagger
+ * /api/v1/health/metrics/query:
+ *   get:
+ *     summary: Query metric percentiles
+ *     tags: [SystemHealth]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: name
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: labels
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: percentile
+ *         schema:
+ *           type: number
+ *           default: 99
+ *       - in: query
+ *         name: from
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *       - in: query
+ *         name: to
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *     responses:
+ *       200:
+ *         description: Metric query result
+ */
+router.get(
+  '/metrics/query',
+  requireAuth,
+  validate(metricQuery, 'query'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await metricsService.queryMetrics(req.query as any);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+/**
+ * @swagger
+ * /api/v1/health/metrics/rollup:
+ *   get:
+ *     summary: Query aggregated metric rollups
+ *     tags: [SystemHealth]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: name
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: resolution
+ *         schema:
+ *           type: string
+ *           enum: [raw, 5m, 1h]
+ *           default: 5m
+ *       - in: query
+ *         name: from
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *       - in: query
+ *         name: to
+ *         schema:
+ *           type: string
+ *           format: date-time
+ *     responses:
+ *       200:
+ *         description: Metric rollup result
+ */
+router.get(
+  '/metrics/rollup',
+  requireAuth,
+  validate(metricRollupQuery, 'query'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await metricsService.queryRollups(req.query as any);
+      res.json(result);
     } catch (err) {
       next(err);
     }

@@ -1,6 +1,8 @@
 import { randomUUID } from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { logger } from '../utils/logger';
+import { getActiveTraceContext } from '../utils/tracing';
+import { enqueueLog } from '../utils/log-writer';
 
 const SENSITIVE_PATHS = [
   '/auth/login',
@@ -25,7 +27,10 @@ export function requestLogging(req: Request, res: Response, next: NextFunction):
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
   const method = req.method;
   const path = req.path;
-  const requestId = (req as Request & { requestId?: string }).requestId;
+  const requestId =
+    (req as Request & { requestId?: string }).requestId ??
+    (req.headers['x-request-id'] as string | undefined) ??
+    randomUUID();
 
   // Read or generate correlation ID
   const correlationId =
@@ -33,9 +38,11 @@ export function requestLogging(req: Request, res: Response, next: NextFunction):
 
   // Attach to request for downstream handlers
   (req as any).correlationId = correlationId;
+  (req as any).requestId = requestId;
 
-  // Set response header immediately so it's present on all responses
+  // Set response headers immediately so they're present on all responses
   res.setHeader('X-Correlation-ID', correlationId);
+  res.setHeader('X-Request-ID', requestId);
 
   const originalSend = res.send;
   res.send = function (data: unknown) {
@@ -53,15 +60,22 @@ export function requestLogging(req: Request, res: Response, next: NextFunction):
     const sanitizedQuery =
       Object.keys(req.query).length > 0 ? sanitizeQuery(req.query as Record<string, unknown>) : undefined;
 
+    const traceContext = getActiveTraceContext();
+    const traceId = traceContext?.traceId ?? (req.headers['x-trace-id'] as string | undefined);
+    const spanId = traceContext?.spanId;
+
     const logData: Record<string, unknown> = {
+      service: process.env.SERVICE_NAME ?? 'backend',
+      environment: process.env.NODE_ENV ?? 'development',
       correlationId,
+      requestId,
+      ...(traceId && { traceId }),
+      ...(spanId && { spanId }),
       method,
       path,
       statusCode,
-      responseTime: `${responseTime}ms`,
+      responseTimeMs: responseTime,
       ip,
-      ...(requestId && { requestId }),
-      ...(isSensitive && { body }),
       ...(sanitizedQuery && { query: sanitizedQuery }),
       body,
       ...(displayAuthHeader && { authorization: displayAuthHeader }),
@@ -73,13 +87,15 @@ export function requestLogging(req: Request, res: Response, next: NextFunction):
         ? `${method} ${path} ${statusCode}`
         : `${method} ${path} ${statusCode} (${responseTime}ms)`;
 
-    if (statusCode >= 500) {
-      logger.error(logData, message);
-    } else if (statusCode >= 400) {
-      logger.warn(logData, message);
-    } else {
-      logger.info(logData, message);
-    }
+    const level = statusCode >= 500 ? 'error' : statusCode >= 400 ? 'warn' : 'info';
+
+    // Route through the buffered async writer to keep overhead low and avoid log loss.
+    enqueueLog({
+      timestamp: new Date().toISOString(),
+      level,
+      message,
+      ...logData,
+    });
 
     return originalSend.call(this, data);
   };

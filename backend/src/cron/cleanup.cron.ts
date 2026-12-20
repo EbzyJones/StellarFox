@@ -7,6 +7,10 @@ import {
   softDeleteOldNotifications,
   archiveFailedDistributions,
   cleanupOldBlockchainEvents,
+  deleteExpiredTraces,
+  rollupMetricSamples,
+  pruneMetricSamples,
+  purgeExpiredLogs,
 } from '../services/cron.service';
 import { withDistributedLock } from '../utils/distributedLock';
 
@@ -70,5 +74,44 @@ export function startCleanupCron(): void {
 
   cron.schedule('0 4 * * *', cleanupBlockchainEventsWithLock);
 
-  logger.info('Cleanup cron jobs scheduled (sessions/tokens: hourly, notifications: daily, distributions/blockchain-events: weekly/daily)');
+  // Every 5 minutes — roll 15-second metric samples into 5-minute and hourly aggregates
+  // Lock TTL: 10 minutes (longer than cron interval)
+  const rollupMetricsWithLock = withDistributedLock('rollupMetrics', 10 * 60, async () => {
+    const result = await rollupMetricSamples();
+    logger.info(result, 'rollupMetrics: completed');
+  });
+
+  cron.schedule('*/5 * * * *', rollupMetricsWithLock);
+
+  // Hourly — prune raw metric samples past 30 days and aggregates past their retention windows
+  // Lock TTL: 90 minutes (longer than cron interval)
+  const pruneMetricsWithLock = withDistributedLock('pruneMetrics', 90 * 60, async () => {
+    const result = await pruneMetricSamples();
+    logger.info(result, 'pruneMetrics: completed');
+  });
+
+  cron.schedule('0 * * * *', pruneMetricsWithLock);
+
+  // Hourly — delete raw traces/spans past retention
+  // Lock TTL: 90 minutes (longer than cron interval)
+  const cleanupTracesWithLock = withDistributedLock('cleanupTraces', 90 * 60, async () => {
+    const count = await deleteExpiredTraces();
+    logger.info({ count }, 'cleanupTraces: completed');
+  });
+
+  cron.schedule('0 * * * *', cleanupTracesWithLock);
+
+  // Daily at 03:30 — purge logs older than the per-environment retention window (90+ days)
+  // Lock TTL: 2 hours (longer than daily interval margin)
+  const purgeLogsWithLock = withDistributedLock('purgeLogs', 2 * 60 * 60, async () => {
+    const result = await purgeExpiredLogs();
+    logger.info(result, 'purgeLogs: completed');
+  });
+
+  cron.schedule('30 3 * * *', purgeLogsWithLock);
+
+  logger.info(
+    'Cleanup cron jobs scheduled (sessions/tokens: hourly, notifications: daily, distributions/blockchain-events: weekly/daily, ' +
+      'metric rollups: every 5m, metric/trace pruning: hourly, log purge: daily)',
+  );
 }

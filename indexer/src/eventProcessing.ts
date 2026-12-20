@@ -4,6 +4,12 @@
 // ============================================================
 
 import { db } from './db';
+import {
+  getTracingService,
+  type Span,
+  type TraceContext,
+  type TracingService,
+} from './tracing';
 
 export interface ProcessedEvent {
   eventId: string;
@@ -49,40 +55,60 @@ export class EventDeduplicator {
   /**
    * Checks if an event has already been processed
    */
-  async isDuplicate(eventId: string): Promise<DeduplicationResult> {
-    // Check in-memory cache first
-    const cachedTime = this.processedEventIds.get(eventId);
-    if (cachedTime) {
-      return {
-        isDuplicate: true,
-        reason: 'in_memory_cache',
-        existingEventId: eventId,
-      };
-    }
+  async isDuplicate(eventId: string, parentSpan?: Span): Promise<DeduplicationResult> {
+    const tracing = getTracingService();
+    const span = tracing.startSpan('event.dedup.check', {
+      parentSpan,
+      attributes: { 'event.id': eventId },
+    });
 
-    // Check database
     try {
-      const result = await db.query(
-        `SELECT id, processed_at FROM processed_events WHERE event_id = $1 LIMIT 1`,
-        [eventId],
-      );
-
-      if (result.rows.length > 0) {
-        const processedAt = new Date(result.rows[0].processed_at);
-        this.processedEventIds.set(eventId, processedAt);
+      // Check in-memory cache first
+      const cachedTime = this.processedEventIds.get(eventId);
+      if (cachedTime) {
+        span.setAttribute('dedup.result', 'duplicate');
+        span.setAttribute('dedup.source', 'in_memory_cache');
+        span.setStatus('ok');
         return {
           isDuplicate: true,
-          reason: 'database',
+          reason: 'in_memory_cache',
           existingEventId: eventId,
         };
       }
-    } catch (error) {
-      console.error(`[EventDeduplicator] Database error checking duplicate: ${eventId}`, error);
-      // On database error, assume not duplicate to allow reprocessing
-      return { isDuplicate: false };
-    }
 
-    return { isDuplicate: false };
+      // Check database
+      try {
+        const result = await db.query(
+          `SELECT id, processed_at FROM processed_events WHERE event_id = $1 LIMIT 1`,
+          [eventId],
+        );
+
+        if (result.rows.length > 0) {
+          const processedAt = new Date(result.rows[0].processed_at);
+          this.processedEventIds.set(eventId, processedAt);
+          span.setAttribute('dedup.result', 'duplicate');
+          span.setAttribute('dedup.source', 'database');
+          span.setStatus('ok');
+          return {
+            isDuplicate: true,
+            reason: 'database',
+            existingEventId: eventId,
+          };
+        }
+      } catch (error) {
+        console.error(`[EventDeduplicator] Database error checking duplicate: ${eventId}`, error);
+        span.recordError(error instanceof Error ? error : new Error(String(error)));
+        span.setAttribute('dedup.result', 'error_fallback');
+        // On database error, assume not duplicate to allow reprocessing
+        return { isDuplicate: false };
+      }
+
+      span.setAttribute('dedup.result', 'unique');
+      span.setStatus('ok');
+      return { isDuplicate: false };
+    } finally {
+      span.end();
+    }
   }
 
   /**
@@ -92,7 +118,19 @@ export class EventDeduplicator {
     eventId: string,
     context: EventProcessingContext,
     eventData: Record<string, any>,
+    parentSpan?: Span,
   ): Promise<boolean> {
+    const tracing = getTracingService();
+    const span = tracing.startSpan('event.dedup.record', {
+      parentSpan,
+      attributes: {
+        'event.id': eventId,
+        'ledger.sequence': context.ledgerSequence,
+        'tx.index': context.txIndex,
+        'event.index': context.eventIndex,
+      },
+    });
+
     try {
       // Use INSERT ... ON CONFLICT DO NOTHING for idempotent writes
       const result = await db.query(
@@ -112,12 +150,19 @@ export class EventDeduplicator {
       // Update cache
       if (result.rowCount && result.rowCount > 0) {
         this.processedEventIds.set(eventId, new Date());
+        span.setAttribute('dedup.recorded', true);
+        span.setStatus('ok');
         return true;
       }
+      span.setAttribute('dedup.recorded', false);
+      span.setStatus('ok');
       return false;
     } catch (error) {
       console.error(`[EventDeduplicator] Failed to record processed event: ${eventId}`, error);
+      span.recordError(error instanceof Error ? error : new Error(String(error)));
       throw error;
+    } finally {
+      span.end();
     }
   }
 
@@ -152,41 +197,60 @@ export class EventOrderingManager {
   /**
    * Validates event ordering and detects violations
    */
-  validateOrdering(context: EventProcessingContext): {
+  validateOrdering(
+    context: EventProcessingContext,
+    parentSpan?: Span,
+  ): {
     isValid: boolean;
     error?: string;
   } {
-    const { ledgerSequence, txIndex, eventIndex } = context;
+    const tracing = getTracingService();
+    const span = tracing.startSpan('event.ordering.validate', {
+      parentSpan,
+      attributes: {
+        'ledger.sequence': context.ledgerSequence,
+        'tx.index': context.txIndex,
+        'event.index': context.eventIndex,
+      },
+    });
 
-    // Ledger must be monotonically increasing or equal
-    if (ledgerSequence < this.lastProcessedLedger) {
-      return {
-        isValid: false,
-        error: `Ledger sequence went backwards: ${this.lastProcessedLedger} -> ${ledgerSequence}`,
-      };
+    try {
+      const { ledgerSequence, txIndex, eventIndex } = context;
+
+      // Ledger must be monotonically increasing or equal
+      if (ledgerSequence < this.lastProcessedLedger) {
+        const error = `Ledger sequence went backwards: ${this.lastProcessedLedger} -> ${ledgerSequence}`;
+        span.setAttribute('ordering.valid', false);
+        span.recordError(new Error(error));
+        return { isValid: false, error };
+      }
+
+      // If same ledger, tx index must be increasing
+      if (ledgerSequence === this.lastProcessedLedger && txIndex < this.lastProcessedTxIndex) {
+        const error = `Transaction index went backwards in ledger ${ledgerSequence}: ${this.lastProcessedTxIndex} -> ${txIndex}`;
+        span.setAttribute('ordering.valid', false);
+        span.recordError(new Error(error));
+        return { isValid: false, error };
+      }
+
+      // If same ledger and tx, event index must be increasing
+      if (
+        ledgerSequence === this.lastProcessedLedger &&
+        txIndex === this.lastProcessedTxIndex &&
+        eventIndex <= this.lastProcessedEventIndex
+      ) {
+        const error = `Event index went backwards in tx ${ledgerSequence}:${txIndex}: ${this.lastProcessedEventIndex} -> ${eventIndex}`;
+        span.setAttribute('ordering.valid', false);
+        span.recordError(new Error(error));
+        return { isValid: false, error };
+      }
+
+      span.setAttribute('ordering.valid', true);
+      span.setStatus('ok');
+      return { isValid: true };
+    } finally {
+      span.end();
     }
-
-    // If same ledger, tx index must be increasing
-    if (ledgerSequence === this.lastProcessedLedger && txIndex < this.lastProcessedTxIndex) {
-      return {
-        isValid: false,
-        error: `Transaction index went backwards in ledger ${ledgerSequence}: ${this.lastProcessedTxIndex} -> ${txIndex}`,
-      };
-    }
-
-    // If same ledger and tx, event index must be increasing
-    if (
-      ledgerSequence === this.lastProcessedLedger &&
-      txIndex === this.lastProcessedTxIndex &&
-      eventIndex <= this.lastProcessedEventIndex
-    ) {
-      return {
-        isValid: false,
-        error: `Event index went backwards in tx ${ledgerSequence}:${txIndex}: ${this.lastProcessedEventIndex} -> ${eventIndex}`,
-      };
-    }
-
-    return { isValid: true };
   }
 
   /**
@@ -241,42 +305,84 @@ export class ExactlyOnceEventProcessor {
     context: EventProcessingContext,
     eventData: Record<string, any>,
     handler: (context: EventProcessingContext, data: Record<string, any>) => Promise<void>,
+    traceContext?: TraceContext,
   ): Promise<{ success: boolean; error?: string }> {
+    const tracing: TracingService = getTracingService();
     const eventId = this.deduplicator.generateEventId(context);
 
-    // Check for duplicates first
-    const dupResult = await this.deduplicator.isDuplicate(eventId);
-    if (dupResult.isDuplicate) {
-      this.stats.duplicatesDetected++;
-      console.warn(`[ExactlyOnce] Duplicate event detected: ${eventId} (${dupResult.reason})`);
-      return { success: false, error: 'duplicate_event' };
-    }
-
-    // Validate ordering
-    const orderingValidation = this.orderingManager.validateOrdering(context);
-    if (!orderingValidation.isValid) {
-      this.stats.orderingViolations++;
-      console.error(`[ExactlyOnce] Ordering violation: ${orderingValidation.error}`);
-      return { success: false, error: 'ordering_violation' };
-    }
+    // Start a span for the whole exactly-once processing pipeline, propagating
+    // any incoming trace context so the event links back to its producer.
+    const span = tracing.startSpan('event.process', {
+      traceContext,
+      attributes: {
+        'event.id': eventId,
+        'ledger.sequence': context.ledgerSequence,
+        'tx.index': context.txIndex,
+        'event.index': context.eventIndex,
+        'event.type': typeof eventData?.type === 'string' ? eventData.type : 'unknown',
+      },
+    });
 
     try {
-      // Process the event
-      await handler(context, eventData);
+      // Check for duplicates first
+      const dupResult = await this.deduplicator.isDuplicate(eventId, span);
+      if (dupResult.isDuplicate) {
+        this.stats.duplicatesDetected++;
+        span.setAttribute('event.outcome', 'duplicate');
+        span.setAttribute('dedup.reason', dupResult.reason ?? 'unknown');
+        span.setStatus('ok');
+        console.warn(`[ExactlyOnce] Duplicate event detected: ${eventId} (${dupResult.reason})`);
+        return { success: false, error: 'duplicate_event' };
+      }
 
-      // Record as processed (idempotent)
-      await this.deduplicator.recordProcessedEvent(eventId, context, eventData);
+      // Validate ordering
+      const orderingValidation = this.orderingManager.validateOrdering(context, span);
+      if (!orderingValidation.isValid) {
+        this.stats.orderingViolations++;
+        span.setAttribute('event.outcome', 'ordering_violation');
+        span.recordError(new Error(orderingValidation.error ?? 'ordering_violation'));
+        console.error(`[ExactlyOnce] Ordering violation: ${orderingValidation.error}`);
+        return { success: false, error: 'ordering_violation' };
+      }
 
-      // Update ordering state
-      this.orderingManager.recordProcessing(context);
+      try {
+        // Process the event inside a child span so handler latency is isolated
+        const handlerSpan = tracing.startSpan('event.handler', {
+          parentSpan: span,
+          attributes: { 'event.id': eventId },
+        });
+        try {
+          await handler(context, eventData);
+          handlerSpan.setStatus('ok');
+        } catch (handlerError) {
+          handlerSpan.recordError(
+            handlerError instanceof Error ? handlerError : new Error(String(handlerError)),
+          );
+          throw handlerError;
+        } finally {
+          handlerSpan.end();
+        }
 
-      this.stats.totalProcessed++;
-      return { success: true };
-    } catch (error) {
-      this.stats.failedProcessing++;
-      const errorMsg = error instanceof Error ? error.message : String(error);
-      console.error(`[ExactlyOnce] Event processing failed: ${eventId}`, errorMsg);
-      return { success: false, error: `processing_error: ${errorMsg}` };
+        // Record as processed (idempotent)
+        await this.deduplicator.recordProcessedEvent(eventId, context, eventData, span);
+
+        // Update ordering state
+        this.orderingManager.recordProcessing(context);
+
+        this.stats.totalProcessed++;
+        span.setAttribute('event.outcome', 'processed');
+        span.setStatus('ok');
+        return { success: true };
+      } catch (error) {
+        this.stats.failedProcessing++;
+        const errorMsg = error instanceof Error ? error.message : String(error);
+        span.setAttribute('event.outcome', 'failed');
+        span.recordError(error instanceof Error ? error : new Error(errorMsg));
+        console.error(`[ExactlyOnce] Event processing failed: ${eventId}`, errorMsg);
+        return { success: false, error: `processing_error: ${errorMsg}` };
+      }
+    } finally {
+      span.end();
     }
   }
 
@@ -289,6 +395,7 @@ export class ExactlyOnceEventProcessor {
       data: Record<string, any>;
     }>,
     handler: (context: EventProcessingContext, data: Record<string, any>) => Promise<void>,
+    traceContext?: TraceContext,
   ): Promise<{
     processed: number;
     failed: number;
@@ -298,29 +405,43 @@ export class ExactlyOnceEventProcessor {
     let failed = 0;
     let duplicates = 0;
 
-    // Sort events by ledger, tx, event index for ordering
-    const sortedEvents = events.sort((a, b) => {
-      if (a.context.ledgerSequence !== b.context.ledgerSequence) {
-        return a.context.ledgerSequence - b.context.ledgerSequence;
-      }
-      if (a.context.txIndex !== b.context.txIndex) {
-        return a.context.txIndex - b.context.txIndex;
-      }
-      return a.context.eventIndex - b.context.eventIndex;
+    const tracing = getTracingService();
+    const batchSpan = tracing.startSpan('event.process.batch', {
+      traceContext,
+      attributes: { 'batch.size': events.length },
     });
 
-    for (const event of sortedEvents) {
-      const result = await this.processEvent(event.context, event.data, handler);
-      if (result.success) {
-        processed++;
-      } else if (result.error === 'duplicate_event') {
-        duplicates++;
-      } else {
-        failed++;
-      }
-    }
+    try {
+      // Sort events by ledger, tx, event index for ordering
+      const sortedEvents = events.sort((a, b) => {
+        if (a.context.ledgerSequence !== b.context.ledgerSequence) {
+          return a.context.ledgerSequence - b.context.ledgerSequence;
+        }
+        if (a.context.txIndex !== b.context.txIndex) {
+          return a.context.txIndex - b.context.txIndex;
+        }
+        return a.context.eventIndex - b.context.eventIndex;
+      });
 
-    return { processed, failed, duplicates };
+      for (const event of sortedEvents) {
+        const result = await this.processEvent(event.context, event.data, handler, traceContext);
+        if (result.success) {
+          processed++;
+        } else if (result.error === 'duplicate_event') {
+          duplicates++;
+        } else {
+          failed++;
+        }
+      }
+
+      batchSpan.setAttribute('batch.processed', processed);
+      batchSpan.setAttribute('batch.failed', failed);
+      batchSpan.setAttribute('batch.duplicates', duplicates);
+      batchSpan.setStatus(failed > 0 ? 'error' : 'ok');
+      return { processed, failed, duplicates };
+    } finally {
+      batchSpan.end();
+    }
   }
 
   /**

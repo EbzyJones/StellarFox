@@ -23,6 +23,199 @@ import {
 collectDefaultMetrics({ register: promRegister });
 
 // ════════════════════════════════════════════════════════════════════════════
+// ── Labeled Metric Ingestion (tiered retention backend) ───────────────────────
+// ════════════════════════════════════════════════════════════════════════════
+
+/** Labels attached to every metric sample for multi-dimensional querying. */
+export interface MetricLabels {
+  service: string;
+  environment: string;
+  eventType: string;
+  status: string;
+}
+
+/** A single labeled sample pushed to the backend ingestion endpoint. */
+export interface MetricSample {
+  name: string;
+  value: number;
+  timestamp: number;
+  labels: MetricLabels;
+}
+
+interface IngestionConfig {
+  endpoint: string;
+  service: string;
+  environment: string;
+  flushIntervalMs: number;
+  maxBufferSize: number;
+  maxRetries: number;
+  retryBaseDelayMs: number;
+  requestTimeoutMs: number;
+}
+
+const ingestionConfig: IngestionConfig = {
+  endpoint: process.env.METRICS_INGESTION_URL ?? 'http://localhost:3000/api/metrics/ingest',
+  service: process.env.METRICS_SERVICE_NAME ?? 'indexer',
+  environment: process.env.METRICS_ENVIRONMENT ?? process.env.NODE_ENV ?? 'development',
+  flushIntervalMs: Number(process.env.METRICS_FLUSH_INTERVAL_MS ?? 5000),
+  maxBufferSize: Number(process.env.METRICS_MAX_BUFFER_SIZE ?? 10000),
+  maxRetries: Number(process.env.METRICS_MAX_RETRIES ?? 5),
+  retryBaseDelayMs: Number(process.env.METRICS_RETRY_BASE_DELAY_MS ?? 250),
+  requestTimeoutMs: Number(process.env.METRICS_REQUEST_TIMEOUT_MS ?? 5000),
+};
+
+let sampleBuffer: MetricSample[] = [];
+let flushTimer: ReturnType<typeof setInterval> | null = null;
+let flushInFlight: Promise<void> | null = null;
+let droppedSamples = 0;
+
+/**
+ * Configure the metric ingestion backend. Intended for startup wiring and tests.
+ */
+export function configureMetricIngestion(config: Partial<IngestionConfig>): void {
+  Object.assign(ingestionConfig, config);
+}
+
+/**
+ * Build the label set for a sample, filling in service/environment defaults.
+ */
+function buildLabels(overrides: Partial<MetricLabels> = {}): MetricLabels {
+  return {
+    service: overrides.service ?? ingestionConfig.service,
+    environment: overrides.environment ?? ingestionConfig.environment,
+    eventType: overrides.eventType ?? 'unknown',
+    status: overrides.status ?? 'success',
+  };
+}
+
+/**
+ * Buffer a labeled metric sample for delivery to the ingestion backend.
+ * Samples are never dropped silently: when the buffer is full the oldest
+ * sample is evicted and counted in `indexer_metrics_samples_dropped_total`.
+ */
+export function recordMetricSample(
+  name: string,
+  value: number,
+  labels: Partial<MetricLabels> = {},
+  timestamp: number = Date.now(),
+): void {
+  if (!Number.isFinite(value)) return;
+
+  if (sampleBuffer.length >= ingestionConfig.maxBufferSize) {
+    sampleBuffer.shift();
+    droppedSamples++;
+    indexerMetricsSamplesDropped.inc();
+  }
+
+  sampleBuffer.push({
+    name,
+    value,
+    timestamp,
+    labels: buildLabels(labels),
+  });
+}
+
+/**
+ * Number of samples currently waiting to be flushed.
+ */
+export function getBufferedSampleCount(): number {
+  return sampleBuffer.length;
+}
+
+/**
+ * Number of samples evicted because the buffer was full.
+ */
+export function getDroppedSampleCount(): number {
+  return droppedSamples;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function postSamples(samples: MetricSample[]): Promise<boolean> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), ingestionConfig.requestTimeoutMs);
+
+  try {
+    const response = await fetch(ingestionConfig.endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ samples }),
+      signal: controller.signal,
+    });
+    return response.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * Flush buffered samples to the ingestion backend with exponential backoff.
+ * Samples are re-queued at the front of the buffer if all retries fail so
+ * that no metric is lost while the backend is unreachable.
+ */
+export async function flushMetricSamples(): Promise<void> {
+  if (flushInFlight) return flushInFlight;
+  if (sampleBuffer.length === 0) return;
+
+  const batch = sampleBuffer;
+  sampleBuffer = [];
+
+  flushInFlight = (async () => {
+    let delivered = false;
+
+    for (let attempt = 0; attempt <= ingestionConfig.maxRetries; attempt++) {
+      delivered = await postSamples(batch);
+      if (delivered) break;
+      if (attempt < ingestionConfig.maxRetries) {
+        await sleep(ingestionConfig.retryBaseDelayMs * 2 ** attempt);
+      }
+    }
+
+    if (!delivered) {
+      // Preserve ordering and avoid unbounded growth.
+      const merged = batch.concat(sampleBuffer);
+      const overflow = Math.max(0, merged.length - ingestionConfig.maxBufferSize);
+      if (overflow > 0) {
+        droppedSamples += overflow;
+        indexerMetricsSamplesDropped.inc(overflow);
+      }
+      sampleBuffer = overflow > 0 ? merged.slice(overflow) : merged;
+    }
+  })();
+
+  try {
+    await flushInFlight;
+  } finally {
+    flushInFlight = null;
+  }
+}
+
+/**
+ * Start periodic flushing of buffered samples.
+ */
+export function startMetricIngestion(): void {
+  if (flushTimer) return;
+  flushTimer = setInterval(() => {
+    void flushMetricSamples();
+  }, ingestionConfig.flushIntervalMs);
+  if (typeof flushTimer.unref === 'function') flushTimer.unref();
+}
+
+/**
+ * Stop periodic flushing. Buffered samples remain until flushed manually.
+ */
+export function stopMetricIngestion(): void {
+  if (flushTimer) {
+    clearInterval(flushTimer);
+    flushTimer = null;
+  }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
 // ── Prometheus Metrics ────────────────────────────────────────────────────────
 // ════════════════════════════════════════════════════════════════════════════
 
@@ -80,6 +273,12 @@ const indexerThroughputEventsPerSecond = new Gauge({
 const indexerThroughputBatchesPerMinute = new Gauge({
   name: 'indexer_throughput_batches_per_minute',
   help: 'Batches processed per minute',
+});
+
+/** Counter for samples evicted from the ingestion buffer. */
+const indexerMetricsSamplesDropped = new Counter({
+  name: 'indexer_metrics_samples_dropped_total',
+  help: 'Total number of metric samples dropped before ingestion',
 });
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -157,7 +356,7 @@ let batchCountAtLastCalculation = 0;
 /**
  * Record a successfully processed event
  */
-export function recordEventSuccess(latencyMs: number): void {
+export function recordEventSuccess(latencyMs: number, eventType: string = 'unknown'): void {
   eventMetrics.totalEvents++;
   eventMetrics.totalLatencyMs += latencyMs;
   eventMetrics.minLatencyMs = Math.min(eventMetrics.minLatencyMs, latencyMs);
@@ -166,12 +365,15 @@ export function recordEventSuccess(latencyMs: number): void {
   
   indexerEventsProcessedSuccess.inc();
   indexerEventProcessingLatency.observe(latencyMs);
+
+  recordMetricSample('indexer_events_processed_total', 1, { eventType, status: 'success' });
+  recordMetricSample('indexer_event_processing_latency_ms', latencyMs, { eventType, status: 'success' });
 }
 
 /**
  * Record a failed event
  */
-export function recordEventFailure(latencyMs?: number): void {
+export function recordEventFailure(latencyMs?: number, eventType: string = 'unknown'): void {
   eventMetrics.totalEvents++;
   eventMetrics.failedEvents++;
   if (latencyMs !== undefined) {
@@ -183,6 +385,11 @@ export function recordEventFailure(latencyMs?: number): void {
   updateEventErrorRate();
   
   indexerEventsProcessedFailure.inc();
+
+  recordMetricSample('indexer_events_processed_total', 1, { eventType, status: 'failed' });
+  if (latencyMs !== undefined) {
+    recordMetricSample('indexer_event_processing_latency_ms', latencyMs, { eventType, status: 'failed' });
+  }
 }
 
 /**
@@ -200,7 +407,7 @@ export function getAverageEventLatency(): number {
 /**
  * Record a successfully processed batch
  */
-export function recordBatchSuccess(latencyMs: number): void {
+export function recordBatchSuccess(latencyMs: number, eventType: string = 'unknown'): void {
   batchMetrics.totalBatches++;
   batchMetrics.totalLatencyMs += latencyMs;
   batchMetrics.minLatencyMs = Math.min(batchMetrics.minLatencyMs, latencyMs);
@@ -209,12 +416,15 @@ export function recordBatchSuccess(latencyMs: number): void {
   
   indexerBatchesProcessedSuccess.inc();
   indexerBatchProcessingLatency.observe(latencyMs);
+
+  recordMetricSample('indexer_batches_processed_total', 1, { eventType, status: 'success' });
+  recordMetricSample('indexer_batch_processing_latency_ms', latencyMs, { eventType, status: 'success' });
 }
 
 /**
  * Record a failed batch
  */
-export function recordBatchFailure(latencyMs?: number): void {
+export function recordBatchFailure(latencyMs?: number, eventType: string = 'unknown'): void {
   batchMetrics.totalBatches++;
   batchMetrics.failedBatches++;
   if (latencyMs !== undefined) {
@@ -226,6 +436,11 @@ export function recordBatchFailure(latencyMs?: number): void {
   updateBatchErrorRate();
   
   indexerBatchesProcessedFailure.inc();
+
+  recordMetricSample('indexer_batches_processed_total', 1, { eventType, status: 'failed' });
+  if (latencyMs !== undefined) {
+    recordMetricSample('indexer_batch_processing_latency_ms', latencyMs, { eventType, status: 'failed' });
+  }
 }
 
 /**
@@ -247,6 +462,7 @@ export function setQueueDepth(pendingCount: number): void {
   queueMetrics.pendingEvents = pendingCount;
   queueMetrics.lastUpdatedAt = new Date();
   indexerQueueDepth.set(pendingCount);
+  recordMetricSample('indexer_queue_depth', pendingCount, { status: 'current' });
 }
 
 /**
@@ -296,6 +512,9 @@ function calculateThroughput(): { eventsPerSecond: number; batchesPerMinute: num
   // Update Prometheus metrics
   indexerThroughputEventsPerSecond.set(eventsPerSecond);
   indexerThroughputBatchesPerMinute.set(batchesPerMinute);
+
+  recordMetricSample('indexer_throughput_events_per_second', eventsPerSecond, { status: 'current' });
+  recordMetricSample('indexer_throughput_batches_per_minute', batchesPerMinute, { status: 'current' });
 
   return { eventsPerSecond, batchesPerMinute };
 }
@@ -455,4 +674,7 @@ export function resetMetrics(): void {
   lastThroughputCalculation = Date.now();
   eventCountAtLastCalculation = 0;
   batchCountAtLastCalculation = 0;
+
+  sampleBuffer = [];
+  droppedSamples = 0;
 }

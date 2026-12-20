@@ -22,6 +22,9 @@ import {
   slowRequestsTotal,
   SLOW_REQUEST_THRESHOLD_MS,
 } from '../services/metrics.service';
+import { recordMetric } from '../services/metric-store.service';
+import { getActiveSpan, annotateSpan } from '../services/tracing.service';
+import { emitSlowRequestEvent } from '../services/alerting.service';
 
 // ── Route-label helpers ───────────────────────────────────────────────────────
 
@@ -62,16 +65,41 @@ function routeLabel(req: Request): string {
  */
 export function httpMetrics(req: Request, res: Response, next: NextFunction): void {
   const endTimer = httpRequestDuration.startTimer();
+  const startMs = Date.now();
 
   res.on('finish', () => {
     const route = routeLabel(req);
+    const statusCode = String(res.statusCode);
     const labels = {
       method: req.method,
       route,
-      status_code: String(res.statusCode),
+      status_code: statusCode,
     };
     endTimer(labels);
     httpRequestsTotal.inc(labels);
+
+    // Mirror into the labeled metric store (sub-second, multi-dimensional).
+    const durationMs = Date.now() - startMs;
+    recordMetric('http_request_duration_ms', durationMs, {
+      method: req.method,
+      route,
+      status: statusCode,
+    });
+    recordMetric('http_requests_total', 1, {
+      method: req.method,
+      route,
+      status: statusCode,
+    });
+
+    // Annotate the active request span with route + status for trace search.
+    const span = getActiveSpan(req);
+    if (span) {
+      annotateSpan(span, {
+        'http.route': route,
+        'http.status_code': res.statusCode,
+        'http.duration_ms': durationMs,
+      });
+    }
   });
 
   next();
@@ -93,6 +121,11 @@ export function slowRequestLogger(req: Request, res: Response, next: NextFunctio
     if (durationMs >= SLOW_REQUEST_THRESHOLD_MS) {
       const route = routeLabel(req);
       slowRequestsTotal.inc({ method: req.method, route });
+      recordMetric('http_slow_requests_total', 1, {
+        method: req.method,
+        route,
+        status: String(res.statusCode),
+      });
       logger.warn(
         {
           method: req.method,
@@ -104,6 +137,15 @@ export function slowRequestLogger(req: Request, res: Response, next: NextFunctio
         },
         `Slow request detected: ${req.method} ${req.path} took ${durationMs}ms`,
       );
+      // Emit an event so alert rules (latency / error correlation) can fire.
+      emitSlowRequestEvent({
+        method: req.method,
+        route,
+        path: req.path,
+        statusCode: res.statusCode,
+        durationMs,
+        thresholdMs: SLOW_REQUEST_THRESHOLD_MS,
+      });
     }
   });
 
@@ -142,6 +184,15 @@ export function requestTimeout(timeoutMs: number = 30_000) {
         },
         `Request timed out after ${timeoutMs}ms: ${req.method} ${req.path}`,
       );
+      recordMetric('http_request_timeouts_total', 1, {
+        method: req.method,
+        route,
+        status: '503',
+      });
+      const span = getActiveSpan(req);
+      if (span) {
+        annotateSpan(span, { 'http.timeout': true, 'http.route': route });
+      }
       res.status(503).json({
         error: {
           statusCode: 503,

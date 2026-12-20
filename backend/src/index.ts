@@ -62,9 +62,22 @@ import { installQueryMonitor } from "./middleware/query-monitoring";
 import { getCircuitBreakerStatus } from "./utils/circuitBreaker";
 import { initConnectionPoolMonitor, getConnectionPoolMonitor } from "./services/connectionPoolMonitor.service";
 import connectionPoolRouter from "./routes/connection-pool.routes";
+import { initTracing, shutdownTracing } from "./observability/tracing";
+import { traceContextMiddleware } from "./observability/traceContext.middleware";
+import { startAlertEvaluationWorker, stopAlertEvaluationWorker } from "./observability/alerting/alertEvaluation.worker";
+import { startMetricFlushLoop, stopMetricFlushLoop } from "./observability/metrics/metricFlush";
+import { startLogFlushLoop, stopLogFlushLoop } from "./observability/logging/logFlush";
+import observabilityRouter from "./routes/observability.routes";
 
 // Initialise Sentry before any other code (captures unhandled rejections/exceptions)
 initSentry(env.SENTRY_DSN, env.NODE_ENV);
+
+// Initialise distributed tracing before any middleware so every request is traced.
+initTracing({
+  serviceName: process.env.OTEL_SERVICE_NAME ?? "backend",
+  environment: env.NODE_ENV,
+  sampleRate: parseFloat(process.env.TRACE_SAMPLE_RATE ?? "1") || 1,
+});
 
 // Wire default production DbAdapter for MarketService
 setDbAdapter(defaultDbAdapter);
@@ -96,6 +109,7 @@ app.use(compression());
 app.use(pinoHttp({ logger }));
 app.use(rateLimit({ windowMs: 60_000, max: 10_000, keyBy: "global" }));
 app.use(requestIdMiddleware);
+app.use(traceContextMiddleware);
 app.use(pinoHttp({ logger, genReqId: (req) => (req as any).requestId }));
 app.use(express.json());
 app.use(requestLogging);
@@ -130,6 +144,9 @@ app.get("/metrics", async (_req, res) => {
   res.set("Content-Type", register.contentType);
   res.end(await register.metrics());
 });
+
+// Observability API — traces, metrics, logs, alerts, dependency graph
+app.use("/api/observability", observabilityRouter);
 
 // Routes
 app.get("/health", async (_req, res) => {
@@ -280,6 +297,10 @@ const server = app.listen(PORT, () => {
   // never throws — a Redis blip must not prevent the API from serving traffic.
   void initJobQueues();
   startWebhookRetryCron();
+  // Observability background workers: alert evaluation, metric + log flush loops.
+  startAlertEvaluationWorker();
+  startMetricFlushLoop();
+  startLogFlushLoop();
 });
 
 // Startup health check — catch misconfigured env vars or failed connections early
@@ -344,6 +365,18 @@ async function gracefulShutdown(signal: string): Promise<void> {
     await shutdownJobQueues();
   } catch (err) {
     logger.warn({ err: (err as Error).message }, "Error shutting down job queues");
+  }
+  try {
+    stopAlertEvaluationWorker();
+    stopMetricFlushLoop();
+    stopLogFlushLoop();
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, "Error stopping observability workers");
+  }
+  try {
+    await shutdownTracing();
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, "Error flushing traces");
   }
   try {
     await pool.end();

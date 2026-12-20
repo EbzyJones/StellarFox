@@ -7,6 +7,8 @@
 import type { Pool, QueryResult, QueryConfig, QueryConfigValues, Submittable } from 'pg';
 import { logger } from '../utils/logger';
 import { dbQueryDuration } from '../services/metrics.service';
+import { trace, SpanStatusCode, type Span } from '@opentelemetry/api';
+=======
 
 /** Default threshold (ms) above which a query is logged as slow. */
 const DEFAULT_SLOW_THRESHOLD_MS = 100;
@@ -83,17 +85,42 @@ export function installQueryMonitor(pool: Pool, options?: QueryMonitorOptions): 
     const fp = fingerprint(sql);
     const start = process.hrtime.bigint();
 
-    return originalQuery(...(args as Parameters<typeof originalQuery>)).then(
-      (result: QueryResult) => {
-        recordTiming(operation, fp, start, threshold);
-        return result;
+    // Create a child span for the database query. The active context (if any)
+    // is picked up automatically by the tracer, so the span is parented to the
+    // request span and trace context propagates through the async execution.
+    const tracer = trace.getTracer('bankerchanger.query-monitor');
+    const span: Span = tracer.startSpan(`db.query ${operation}`, {
+      attributes: {
+        'db.system': 'postgresql',
+        'db.operation': operation,
+        'db.statement.fingerprint': fp,
       },
-      (err: unknown) => {
-        recordTiming(operation, fp, start, threshold);
-        logger.error({ fp, err: err instanceof Error ? err.message : String(err) }, 'Query error');
-        throw err;
-      },
-    );
+    });
+
+    return trace
+      .getTracer('bankerchanger.query-monitor')
+      .startActiveSpan(`db.query ${operation}`, { attributes: span.attributes }, (activeSpan) => {
+        return originalQuery(...(args as Parameters<typeof originalQuery>)).then(
+          (result: QueryResult) => {
+            const elapsedMs = recordTiming(operation, fp, start, threshold);
+            activeSpan.setAttribute('db.duration_ms', elapsedMs);
+            activeSpan.setAttribute('db.rows', result?.rowCount ?? 0);
+            activeSpan.setStatus({ code: SpanStatusCode.OK });
+            activeSpan.end();
+            return result;
+          },
+          (err: unknown) => {
+            const elapsedMs = recordTiming(operation, fp, start, threshold);
+            const message = err instanceof Error ? err.message : String(err);
+            activeSpan.setAttribute('db.duration_ms', elapsedMs);
+            activeSpan.recordException(err instanceof Error ? err : new Error(message));
+            activeSpan.setStatus({ code: SpanStatusCode.ERROR, message });
+            activeSpan.end();
+            logger.error({ fp, err: message }, 'Query error');
+            throw err;
+          },
+        );
+      });
   }
 
   // Preserve Submittable interface if present
@@ -110,7 +137,7 @@ export function installQueryMonitor(pool: Pool, options?: QueryMonitorOptions): 
   return pool;
 }
 
-function recordTiming(operation: string, fingerprint: string, start: bigint, threshold: number): void {
+function recordTiming(operation: string, fingerprint: string, start: bigint, threshold: number): number {
   const elapsedNs = Number(process.hrtime.bigint() - start);
   const elapsedMs = elapsedNs / 1_000_000;
 
@@ -122,4 +149,6 @@ function recordTiming(operation: string, fingerprint: string, start: bigint, thr
       'Slow query detected — consider optimization (indexes, query rewrite, caching)',
     );
   }
+
+  return elapsedMs;
 }

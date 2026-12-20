@@ -84,6 +84,69 @@ const envSchema = z.object({
   // disabling the matching node-cron jobs would run them twice. See queue/README.md
   // for the migration path.
   JOB_QUEUE_SCHEDULER_ENABLED: z.coerce.boolean().default(false),
+
+  // ── Observability: Distributed Tracing ──────────────────────────────────────
+  // Master switch for trace collection. When disabled, spans are no-ops.
+  TRACING_ENABLED: z.coerce.boolean().default(true),
+  // Head-based sampling ratio applied at span creation (0..1). 1 = trace every request.
+  TRACING_SAMPLE_RATE: z.coerce.number().min(0).max(1).default(1),
+  // Tail-based sampling ratio applied at trace completion (0..1). Errors and slow
+  // traces are always kept regardless of this value.
+  TRACING_TAIL_SAMPLE_RATE: z.coerce.number().min(0).max(1).default(1),
+  // Per-service head sampling overrides, e.g. "api=0.5,worker=0.1". Unlisted
+  // services fall back to TRACING_SAMPLE_RATE.
+  TRACING_SERVICE_SAMPLE_RATES: z.string().default(''),
+  // Traces slower than this (ms) are always retained by tail sampling.
+  TRACING_SLOW_TRACE_THRESHOLD_MS: z.coerce.number().int().positive().default(1000),
+  // Raw trace retention window (days) before downsampling/expiry.
+  TRACING_RETENTION_DAYS: z.coerce.number().int().positive().default(30),
+  // Maximum spans buffered in memory before a forced flush.
+  TRACING_BUFFER_MAX_SPANS: z.coerce.number().int().positive().default(5000),
+  // Interval (ms) at which buffered spans are flushed to storage.
+  TRACING_FLUSH_INTERVAL_MS: z.coerce.number().int().positive().default(1000),
+
+  // ── Observability: Metrics ──────────────────────────────────────────────────
+  METRICS_ENABLED: z.coerce.boolean().default(true),
+  // Raw metric retention (days) — default 30 days.
+  METRICS_RAW_RETENTION_DAYS: z.coerce.number().int().positive().default(30),
+  // 5-minute aggregated metric retention (days) — default 1 year.
+  METRICS_AGGREGATED_RETENTION_DAYS: z.coerce.number().int().positive().default(365),
+  // Hourly rollup retention (days) — default 2 years.
+  METRICS_HOURLY_RETENTION_DAYS: z.coerce.number().int().positive().default(730),
+  // Interval (ms) at which raw metrics are rolled up into aggregates.
+  METRICS_ROLLUP_INTERVAL_MS: z.coerce.number().int().positive().default(60_000),
+
+  // ── Observability: Logging ──────────────────────────────────────────────────
+  LOGGING_ENABLED: z.coerce.boolean().default(true),
+  // Log retention window (days) — must be >= 90 to satisfy the retention policy.
+  LOG_RETENTION_DAYS: z.coerce.number().int().min(90).default(90),
+  // Maximum number of log records buffered before a forced flush.
+  LOG_INGEST_BUFFER_SIZE: z.coerce.number().int().positive().default(1000),
+  // Interval (ms) at which the log buffer is flushed to the sink.
+  LOG_FLUSH_INTERVAL_MS: z.coerce.number().int().positive().default(1000),
+  // Environment label attached to every log record for multi-environment separation.
+  LOG_ENVIRONMENT: z.string().optional(),
+
+  // ── Observability: Alerting ─────────────────────────────────────────────────
+  ALERTING_ENABLED: z.coerce.boolean().default(true),
+  // Interval (ms) at which alert rules are evaluated.
+  ALERT_EVALUATION_INTERVAL_MS: z.coerce.number().int().positive().default(15_000),
+  // Maximum delivery attempts for a notification before it is dead-lettered.
+  ALERT_NOTIFICATION_MAX_RETRIES: z.coerce.number().int().min(0).default(3),
+  // Per-attempt timeout (ms) for notification delivery.
+  ALERT_NOTIFICATION_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
+  // Window (ms) during which identical alerts are deduplicated.
+  ALERT_DEDUP_WINDOW_MS: z.coerce.number().int().positive().default(300_000),
+  // Slack incoming webhook URL for alert delivery.
+  ALERT_SLACK_WEBHOOK_URL: z.string().url().optional(),
+  // PagerDuty Events API routing key for alert delivery.
+  ALERT_PAGERDUTY_ROUTING_KEY: z.string().min(1).optional(),
+  // SMS provider selection and credentials.
+  ALERT_SMS_PROVIDER: z.enum(['twilio', 'sns', 'none']).default('none'),
+  ALERT_SMS_FROM_NUMBER: z.string().optional(),
+  ALERT_SMS_TO_NUMBERS: z.string().default(''),
+  ALERT_SMS_ACCOUNT_SID: z.string().optional(),
+  ALERT_SMS_AUTH_TOKEN: z.string().optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;
@@ -115,4 +178,121 @@ export function getEnv(): Env {
     throw new Error('Environment not validated. Call validateEnv() first.');
   }
   return validatedEnv;
+}
+
+export interface TracingConfig {
+  enabled: boolean;
+  sampleRate: number;
+  tailSampleRate: number;
+  serviceSampleRates: Record<string, number>;
+  slowTraceThresholdMs: number;
+  retentionDays: number;
+  bufferMaxSpans: number;
+  flushIntervalMs: number;
+}
+
+export interface MetricsConfig {
+  enabled: boolean;
+  rawRetentionDays: number;
+  aggregatedRetentionDays: number;
+  hourlyRetentionDays: number;
+  rollupIntervalMs: number;
+}
+
+export interface LoggingConfig {
+  enabled: boolean;
+  retentionDays: number;
+  ingestBufferSize: number;
+  flushIntervalMs: number;
+  environment: string;
+}
+
+export interface AlertingConfig {
+  enabled: boolean;
+  evaluationIntervalMs: number;
+  notificationMaxRetries: number;
+  notificationTimeoutMs: number;
+  dedupWindowMs: number;
+  slackWebhookUrl?: string;
+  pagerDutyRoutingKey?: string;
+  sms: {
+    provider: 'twilio' | 'sns' | 'none';
+    fromNumber?: string;
+    toNumbers: string[];
+    accountSid?: string;
+    authToken?: string;
+  };
+}
+
+function parseServiceSampleRates(raw: string): Record<string, number> {
+  const rates: Record<string, number> = {};
+  for (const entry of raw.split(',')) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const [service, value] = trimmed.split('=').map(part => part.trim());
+    if (!service || value === undefined) continue;
+    const parsed = Number(value);
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) {
+      rates[service] = parsed;
+    }
+  }
+  return rates;
+}
+
+export function getTracingConfig(): TracingConfig {
+  const env = getEnv();
+  return {
+    enabled: env.TRACING_ENABLED,
+    sampleRate: env.TRACING_SAMPLE_RATE,
+    tailSampleRate: env.TRACING_TAIL_SAMPLE_RATE,
+    serviceSampleRates: parseServiceSampleRates(env.TRACING_SERVICE_SAMPLE_RATES),
+    slowTraceThresholdMs: env.TRACING_SLOW_TRACE_THRESHOLD_MS,
+    retentionDays: env.TRACING_RETENTION_DAYS,
+    bufferMaxSpans: env.TRACING_BUFFER_MAX_SPANS,
+    flushIntervalMs: env.TRACING_FLUSH_INTERVAL_MS,
+  };
+}
+
+export function getMetricsConfig(): MetricsConfig {
+  const env = getEnv();
+  return {
+    enabled: env.METRICS_ENABLED,
+    rawRetentionDays: env.METRICS_RAW_RETENTION_DAYS,
+    aggregatedRetentionDays: env.METRICS_AGGREGATED_RETENTION_DAYS,
+    hourlyRetentionDays: env.METRICS_HOURLY_RETENTION_DAYS,
+    rollupIntervalMs: env.METRICS_ROLLUP_INTERVAL_MS,
+  };
+}
+
+export function getLoggingConfig(): LoggingConfig {
+  const env = getEnv();
+  return {
+    enabled: env.LOGGING_ENABLED,
+    retentionDays: env.LOG_RETENTION_DAYS,
+    ingestBufferSize: env.LOG_INGEST_BUFFER_SIZE,
+    flushIntervalMs: env.LOG_FLUSH_INTERVAL_MS,
+    environment: env.LOG_ENVIRONMENT ?? env.NODE_ENV,
+  };
+}
+
+export function getAlertingConfig(): AlertingConfig {
+  const env = getEnv();
+  return {
+    enabled: env.ALERTING_ENABLED,
+    evaluationIntervalMs: env.ALERT_EVALUATION_INTERVAL_MS,
+    notificationMaxRetries: env.ALERT_NOTIFICATION_MAX_RETRIES,
+    notificationTimeoutMs: env.ALERT_NOTIFICATION_TIMEOUT_MS,
+    dedupWindowMs: env.ALERT_DEDUP_WINDOW_MS,
+    slackWebhookUrl: env.ALERT_SLACK_WEBHOOK_URL,
+    pagerDutyRoutingKey: env.ALERT_PAGERDUTY_ROUTING_KEY,
+    sms: {
+      provider: env.ALERT_SMS_PROVIDER,
+      fromNumber: env.ALERT_SMS_FROM_NUMBER,
+      toNumbers: env.ALERT_SMS_TO_NUMBERS.split(',')
+        .map(n => n.trim())
+        .filter(Boolean),
+      accountSid: env.ALERT_SMS_ACCOUNT_SID,
+      authToken: env.ALERT_SMS_AUTH_TOKEN,
+    },
+  };
 }

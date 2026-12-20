@@ -10,8 +10,53 @@ import { logger } from '../utils/logger';
 import * as queryOptimization from '../services/query-optimization.service';
 import * as memoryDetection from '../services/memory-leak-detection.service';
 import * as cacheStrategy from '../services/cache-strategy.service';
+import * as metricsService from '../services/metrics.service';
+import * as tracingService from '../services/tracing.service';
 
 const router = Router();
+
+/**
+ * Parse a comma-separated label selector query param into a label map.
+ * Example: ?labels=service:api,region:us-east
+ */
+function parseLabels(raw: unknown): Record<string, string> | undefined {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    return undefined;
+  }
+
+  const labels: Record<string, string> = {};
+  for (const pair of raw.split(',')) {
+    const idx = pair.indexOf(':');
+    if (idx <= 0) continue;
+    const key = pair.slice(0, idx).trim();
+    const value = pair.slice(idx + 1).trim();
+    if (key && value) {
+      labels[key] = value;
+    }
+  }
+
+  return Object.keys(labels).length > 0 ? labels : undefined;
+}
+
+/**
+ * Parse a duration window query param (e.g. "15m", "1h", "24h") into milliseconds.
+ */
+function parseWindow(raw: unknown, fallbackMs: number): number {
+  if (typeof raw !== 'string') return fallbackMs;
+  const match = /^(\d+)(s|m|h|d)$/.exec(raw.trim());
+  if (!match) return fallbackMs;
+
+  const value = parseInt(match[1], 10);
+  const unit = match[2];
+  const multipliers: Record<string, number> = {
+    s: 1000,
+    m: 60 * 1000,
+    h: 60 * 60 * 1000,
+    d: 24 * 60 * 60 * 1000,
+  };
+
+  return value * multipliers[unit];
+}
 
 /**
  * GET /performance/health
@@ -259,6 +304,163 @@ router.post('/cache/clear', async (req: Request, res: Response) => {
 });
 
 /**
+ * GET /performance/metrics/percentiles
+ * Query metric percentiles (p50/p95/p99) with optional label filtering
+ */
+router.get('/metrics/percentiles', async (req: Request, res: Response) => {
+  try {
+    const metricName = req.query.metric as string;
+    if (!metricName) {
+      return res.status(400).json({
+        error: 'metric query parameter is required',
+        example: '/performance/metrics/percentiles?metric=http_request_duration_ms&window=15m&labels=service:api',
+      });
+    }
+
+    const windowMs = parseWindow(req.query.window, 15 * 60 * 1000);
+    const labels = parseLabels(req.query.labels);
+    const percentiles = (req.query.percentiles as string | undefined)
+      ?.split(',')
+      .map((p) => parseFloat(p))
+      .filter((p) => !Number.isNaN(p) && p > 0 && p <= 100) || [50, 95, 99];
+
+    const startTime = Date.now();
+    const result = await metricsService.queryPercentiles(metricName, {
+      windowMs,
+      labels,
+      percentiles,
+    });
+    const queryLatencyMs = Date.now() - startTime;
+
+    res.json({
+      timestamp: new Date().toISOString(),
+      metric: metricName,
+      windowMs,
+      labels,
+      percentiles: result,
+      queryLatencyMs,
+    });
+  } catch (err) {
+    logger.error({ err }, 'Metric percentile query failed');
+    res.status(500).json({ error: 'Metric percentile query failed' });
+  }
+});
+
+/**
+ * GET /performance/metrics/rollups
+ * Inspect aggregated metric rollups (5-minute and hourly tiers)
+ */
+router.get('/metrics/rollups', async (req: Request, res: Response) => {
+  try {
+    const metricName = req.query.metric as string;
+    const tier = (req.query.tier as string) || '5m';
+
+    if (tier !== '5m' && tier !== '1h') {
+      return res.status(400).json({
+        error: 'tier must be either "5m" or "1h"',
+      });
+    }
+
+    const windowMs = parseWindow(req.query.window, tier === '1h' ? 24 * 60 * 60 * 1000 : 60 * 60 * 1000);
+    const labels = parseLabels(req.query.labels);
+
+    const rollups = await metricsService.getRollups({
+      metricName,
+      tier,
+      windowMs,
+      labels,
+    });
+
+    res.json({
+      timestamp: new Date().toISOString(),
+      metric: metricName || null,
+      tier,
+      windowMs,
+      labels,
+      count: rollups.length,
+      rollups,
+    });
+  } catch (err) {
+    logger.error({ err }, 'Metric rollup inspection failed');
+    res.status(500).json({ error: 'Metric rollup inspection failed' });
+  }
+});
+
+/**
+ * GET /performance/traces/latency
+ * Trace latency analysis across services
+ */
+router.get('/traces/latency', async (req: Request, res: Response) => {
+  try {
+    const windowMs = parseWindow(req.query.window, 15 * 60 * 1000);
+    const service = req.query.service as string | undefined;
+    const operation = req.query.operation as string | undefined;
+
+    const startTime = Date.now();
+    const analysis = await tracingService.analyzeLatency({
+      windowMs,
+      service,
+      operation,
+    });
+    const queryLatencyMs = Date.now() - startTime;
+
+    res.json({
+      timestamp: new Date().toISOString(),
+      windowMs,
+      service: service || null,
+      operation: operation || null,
+      analysis,
+      queryLatencyMs,
+    });
+  } catch (err) {
+    logger.error({ err }, 'Trace latency analysis failed');
+    res.status(500).json({ error: 'Trace latency analysis failed' });
+  }
+});
+
+/**
+ * GET /performance/traces/dependencies
+ * Service dependency graph derived from collected traces
+ */
+router.get('/traces/dependencies', async (req: Request, res: Response) => {
+  try {
+    const windowMs = parseWindow(req.query.window, 60 * 60 * 1000);
+    const graph = await tracingService.getDependencyGraph({ windowMs });
+
+    res.json({
+      timestamp: new Date().toISOString(),
+      windowMs,
+      graph,
+    });
+  } catch (err) {
+    logger.error({ err }, 'Trace dependency graph retrieval failed');
+    res.status(500).json({ error: 'Trace dependency graph retrieval failed' });
+  }
+});
+
+/**
+ * GET /performance/traces/errors
+ * Error correlation across traces and services
+ */
+router.get('/traces/errors', async (req: Request, res: Response) => {
+  try {
+    const windowMs = parseWindow(req.query.window, 15 * 60 * 1000);
+    const service = req.query.service as string | undefined;
+    const correlation = await tracingService.correlateErrors({ windowMs, service });
+
+    res.json({
+      timestamp: new Date().toISOString(),
+      windowMs,
+      service: service || null,
+      correlation,
+    });
+  } catch (err) {
+    logger.error({ err }, 'Trace error correlation failed');
+    res.status(500).json({ error: 'Trace error correlation failed' });
+  }
+});
+
+/**
  * GET /performance/report
  * Comprehensive performance report
  */
@@ -268,12 +470,16 @@ router.get('/report', async (req: Request, res: Response) => {
     const queries = await queryOptimization.getTopSlowQueries(5);
     const cacheStats = await cacheStrategy.getCacheStats();
     const recommendations = await queryOptimization.getOptimizationRecommendations();
+    const traceLatency = await tracingService.analyzeLatency({ windowMs: 15 * 60 * 1000 });
 
     res.json({
       timestamp: new Date().toISOString(),
       summary: {
         status: memoryStatus.leak.isLeaking ? 'warning' : 'ok',
         cacheHitRate: (cacheStats.hitRate * 100).toFixed(1) + '%',
+      },
+      tracing: {
+        latency: traceLatency,
       },
       memory: {
         current: {

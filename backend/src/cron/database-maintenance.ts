@@ -2,6 +2,7 @@ import cron from 'node-cron';
 import backupService from '../services/BackupService';
 import partitioningService from '../services/PartitioningService';
 import monitoringService from '../services/MonitoringService';
+import observabilityMaintenanceService from '../services/ObservabilityMaintenanceService';
 import { Logger } from '../utils/logger';
 
 const logger = Logger.getLogger('DatabaseMaintenance');
@@ -205,6 +206,79 @@ export function scheduleBackupValidation(schedule: string = '0 1 * * 6') {
 }
 
 /**
+ * Schedule observability metric rollups (15s raw -> 5m -> 1h)
+ * Default: Every minute
+ */
+export function scheduleMetricRollups(schedule: string = '* * * * *') {
+  const task = cron.schedule(schedule, async () => {
+    try {
+      const result = await observabilityMaintenanceService.runMetricRollups();
+      logger.info('Metric rollups completed', {
+        raw_to_5m: result.rawTo5m,
+        five_min_to_hourly: result.fiveMinToHourly,
+      });
+    } catch (error) {
+      logger.error('Metric rollups failed', { error: String(error) });
+    }
+  });
+
+  logger.info('Metric rollups scheduled', { schedule });
+  return task;
+}
+
+/**
+ * Schedule partition creation/rotation for trace, metric and log tables
+ * Default: Daily at 1:30 AM
+ */
+export function scheduleObservabilityPartitionRotation(schedule: string = '30 1 * * *') {
+  const task = cron.schedule(schedule, async () => {
+    try {
+      logger.info('Starting observability partition rotation');
+      const tables = observabilityMaintenanceService.getObservabilityTables();
+      for (const table of tables) {
+        try {
+          const success = await observabilityMaintenanceService.rotateTablePartition(table);
+          logger.info('Observability partition rotated', { table, success });
+        } catch (error) {
+          logger.error('Observability partition rotation failed for table', {
+            table,
+            error: String(error),
+          });
+        }
+      }
+    } catch (error) {
+      logger.error('Observability partition rotation batch failed', { error: String(error) });
+    }
+  });
+
+  logger.info('Observability partition rotation scheduled', { schedule });
+  return task;
+}
+
+/**
+ * Schedule retention policy application for traces, metrics and logs
+ * Default: Daily at 2:30 AM
+ */
+export function scheduleObservabilityRetention(schedule: string = '30 2 * * *') {
+  const task = cron.schedule(schedule, async () => {
+    try {
+      logger.info('Starting observability retention enforcement');
+      const result = await observabilityMaintenanceService.applyRetentionPolicies();
+      logger.info('Observability retention enforced', {
+        traces_deleted: result.tracesDeleted,
+        metrics_deleted: result.metricsDeleted,
+        logs_deleted: result.logsDeleted,
+      });
+    } catch (error) {
+      logger.error('Observability retention enforcement failed', { error: String(error) });
+    }
+  });
+
+  logger.info('Observability retention scheduled', { schedule });
+  return task;
+}
+
+/**
  * Initialize all database maintenance jobs
  */
 export function initializeDatabaseMaintenance() {
@@ -237,6 +311,19 @@ export function initializeDatabaseMaintenance() {
     jobs.push(scheduleTableAnalysis(process.env.TABLE_ANALYSIS_SCHEDULE || '0 5 * * *'));
   }
 
+  // Observability jobs (tracing, metrics, logging)
+  if (process.env.ENABLE_OBSERVABILITY_MAINTENANCE !== 'false') {
+    jobs.push(scheduleMetricRollups(process.env.METRIC_ROLLUP_SCHEDULE || '* * * * *'));
+    jobs.push(
+      scheduleObservabilityPartitionRotation(
+        process.env.OBSERVABILITY_PARTITION_SCHEDULE || '30 1 * * *',
+      ),
+    );
+    jobs.push(
+      scheduleObservabilityRetention(process.env.OBSERVABILITY_RETENTION_SCHEDULE || '30 2 * * *'),
+    );
+  }
+
   logger.info(`${jobs.length} database maintenance jobs initialized`);
 
   return jobs;
@@ -251,5 +338,8 @@ export default {
   scheduleAnomalyDetection,
   scheduleTableAnalysis,
   scheduleBackupValidation,
+  scheduleMetricRollups,
+  scheduleObservabilityPartitionRotation,
+  scheduleObservabilityRetention,
   initializeDatabaseMaintenance,
 };

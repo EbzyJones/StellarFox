@@ -1179,3 +1179,448 @@ export type WebhookSubscription = typeof webhookSubscriptions.$inferSelect;
 export type NewWebhookSubscription = typeof webhookSubscriptions.$inferInsert;
 export type WebhookDelivery = typeof webhookDeliveries.$inferSelect;
 export type NewWebhookDelivery = typeof webhookDeliveries.$inferInsert;
+
+// ---------------------------------------------------------------------------
+// Observability: distributed tracing (#548)
+// ---------------------------------------------------------------------------
+
+export const traces = pgTable(
+  'traces',
+  {
+    id: text('id').primaryKey(), // 32-char hex trace id
+    trace_id: text('trace_id').notNull(),
+    parent_span_id: text('parent_span_id'),
+    root_service: text('root_service').notNull(),
+    root_operation: text('root_operation').notNull(),
+    status: text('status').notNull().default('ok'), // 'ok' | 'error' | 'unset'
+    start_time: timestamp('start_time', { withTimezone: true }).notNull(),
+    end_time: timestamp('end_time', { withTimezone: true }),
+    duration_ms: numeric('duration_ms', { precision: 14, scale: 3 }),
+    span_count: integer('span_count').notNull().default(0),
+    error_count: integer('error_count').notNull().default(0),
+    sampled: boolean('sampled').notNull().default(true),
+    environment: text('environment').notNull().default('production'),
+    attributes: jsonb('attributes').default('{}'),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    trace_id_idx: uniqueIndex('traces_trace_id_idx').on(table.trace_id),
+    start_time_idx: index('traces_start_time_idx').on(table.start_time),
+    service_start_idx: index('traces_service_start_idx').on(table.root_service, table.start_time),
+    status_start_idx: index('traces_status_start_idx').on(table.status, table.start_time),
+    duration_idx: index('traces_duration_idx').on(table.duration_ms),
+    env_start_idx: index('traces_env_start_idx').on(table.environment, table.start_time),
+  }),
+);
+
+export const spans = pgTable(
+  'spans',
+  {
+    id: text('id').primaryKey(), // 16-char hex span id
+    trace_id: text('trace_id')
+      .notNull()
+      .references(() => traces.trace_id, { onDelete: 'cascade' }),
+    parent_span_id: text('parent_span_id'),
+    service_name: text('service_name').notNull(),
+    operation_name: text('operation_name').notNull(),
+    span_kind: text('span_kind').notNull().default('internal'), // 'server' | 'client' | 'producer' | 'consumer' | 'internal'
+    status: text('status').notNull().default('ok'), // 'ok' | 'error' | 'unset'
+    status_message: text('status_message'),
+    start_time: timestamp('start_time', { withTimezone: true }).notNull(),
+    end_time: timestamp('end_time', { withTimezone: true }),
+    duration_ms: numeric('duration_ms', { precision: 14, scale: 3 }),
+    attributes: jsonb('attributes').default('{}'),
+    events: jsonb('events').default('[]'),
+    environment: text('environment').notNull().default('production'),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    trace_id_idx: index('spans_trace_id_idx').on(table.trace_id),
+    parent_idx: index('spans_parent_idx').on(table.parent_span_id),
+    service_operation_idx: index('spans_service_operation_idx').on(
+      table.service_name,
+      table.operation_name,
+    ),
+    start_time_idx: index('spans_start_time_idx').on(table.start_time),
+    status_idx: index('spans_status_idx').on(table.status),
+    attributes_gin_idx: index('spans_attributes_gin_idx').using('gin', table.attributes),
+  }),
+);
+
+/** Pre-aggregated service dependency edges derived from spans. */
+export const serviceDependencies = pgTable(
+  'service_dependencies',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    source_service: text('source_service').notNull(),
+    target_service: text('target_service').notNull(),
+    operation_name: text('operation_name'),
+    window_start: timestamp('window_start', { withTimezone: true }).notNull(),
+    window_end: timestamp('window_end', { withTimezone: true }).notNull(),
+    call_count: integer('call_count').notNull().default(0),
+    error_count: integer('error_count').notNull().default(0),
+    avg_duration_ms: numeric('avg_duration_ms', { precision: 14, scale: 3 }),
+    p95_duration_ms: numeric('p95_duration_ms', { precision: 14, scale: 3 }),
+    p99_duration_ms: numeric('p99_duration_ms', { precision: 14, scale: 3 }),
+    environment: text('environment').notNull().default('production'),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    edge_window_idx: index('service_dependencies_edge_window_idx').on(
+      table.source_service,
+      table.target_service,
+      table.window_start,
+    ),
+    window_idx: index('service_dependencies_window_idx').on(table.window_start),
+  }),
+);
+
+export type Trace = typeof traces.$inferSelect;
+export type NewTrace = typeof traces.$inferInsert;
+export type Span = typeof spans.$inferSelect;
+export type NewSpan = typeof spans.$inferInsert;
+export type ServiceDependency = typeof serviceDependencies.$inferSelect;
+export type NewServiceDependency = typeof serviceDependencies.$inferInsert;
+
+// ---------------------------------------------------------------------------
+// Observability: metrics collection and aggregation (#549)
+// ---------------------------------------------------------------------------
+
+/** Metric series registry — one row per unique metric + label set. */
+export const metricSeries = pgTable(
+  'metric_series',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    metric_name: text('metric_name').notNull(),
+    metric_type: text('metric_type').notNull().default('gauge'), // 'counter' | 'gauge' | 'histogram' | 'summary'
+    unit: text('unit').default(''),
+    labels: jsonb('labels').notNull().default('{}'),
+    labels_hash: text('labels_hash').notNull(),
+    service_name: text('service_name'),
+    environment: text('environment').notNull().default('production'),
+    description: text('description'),
+    first_seen_at: timestamp('first_seen_at', { withTimezone: true }).notNull().defaultNow(),
+    last_seen_at: timestamp('last_seen_at', { withTimezone: true }).notNull().defaultNow(),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    series_unique_idx: uniqueIndex('metric_series_unique_idx').on(
+      table.metric_name,
+      table.labels_hash,
+      table.environment,
+    ),
+    metric_name_idx: index('metric_series_metric_name_idx').on(table.metric_name),
+    labels_gin_idx: index('metric_series_labels_gin_idx').using('gin', table.labels),
+    service_idx: index('metric_series_service_idx').on(table.service_name),
+  }),
+);
+
+/** Raw metric samples (15-second resolution, 30-day retention). */
+export const metricSamples = pgTable(
+  'metric_samples',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    series_id: bigserial('series_id', { mode: 'number' })
+      .notNull()
+      .references(() => metricSeries.id, { onDelete: 'cascade' }),
+    timestamp: timestamp('timestamp', { withTimezone: true }).notNull(),
+    value: numeric('value', { precision: 20, scale: 6 }).notNull(),
+    count: integer('count').default(1),
+    sum: numeric('sum', { precision: 20, scale: 6 }),
+    min: numeric('min', { precision: 20, scale: 6 }),
+    max: numeric('max', { precision: 20, scale: 6 }),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    series_ts_idx: index('metric_samples_series_ts_idx').on(table.series_id, table.timestamp),
+    ts_idx: index('metric_samples_ts_idx').on(table.timestamp),
+  }),
+);
+
+/** Aggregated metric rollups (5-minute for 1 year, hourly for 1+ year). */
+export const metricRollups = pgTable(
+  'metric_rollups',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    series_id: bigserial('series_id', { mode: 'number' })
+      .notNull()
+      .references(() => metricSeries.id, { onDelete: 'cascade' }),
+    bucket_start: timestamp('bucket_start', { withTimezone: true }).notNull(),
+    bucket_size: text('bucket_size').notNull(), // '5m' | '1h'
+    sample_count: integer('sample_count').notNull().default(0),
+    avg_value: numeric('avg_value', { precision: 20, scale: 6 }),
+    min_value: numeric('min_value', { precision: 20, scale: 6 }),
+    max_value: numeric('max_value', { precision: 20, scale: 6 }),
+    sum_value: numeric('sum_value', { precision: 20, scale: 6 }),
+    p50_value: numeric('p50_value', { precision: 20, scale: 6 }),
+    p95_value: numeric('p95_value', { precision: 20, scale: 6 }),
+    p99_value: numeric('p99_value', { precision: 20, scale: 6 }),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    rollup_unique_idx: uniqueIndex('metric_rollups_unique_idx').on(
+      table.series_id,
+      table.bucket_size,
+      table.bucket_start,
+    ),
+    rollup_query_idx: index('metric_rollups_query_idx').on(
+      table.bucket_size,
+      table.bucket_start,
+      table.series_id,
+    ),
+  }),
+);
+
+export type MetricSeries = typeof metricSeries.$inferSelect;
+export type NewMetricSeries = typeof metricSeries.$inferInsert;
+export type MetricSample = typeof metricSamples.$inferSelect;
+export type NewMetricSample = typeof metricSamples.$inferInsert;
+export type MetricRollup = typeof metricRollups.$inferSelect;
+export type NewMetricRollup = typeof metricRollups.$inferInsert;
+
+// ---------------------------------------------------------------------------
+// Observability: centralized logging aggregation (#550)
+// ---------------------------------------------------------------------------
+
+/** Structured JSON logs, partitioned by time for retention management. */
+export const logEntries = pgTable(
+  'log_entries',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    timestamp: timestamp('timestamp', { withTimezone: true }).notNull().defaultNow(),
+    service_name: text('service_name').notNull(),
+    environment: text('environment').notNull().default('production'),
+    level: text('level').notNull(), // 'debug' | 'info' | 'warn' | 'error' | 'fatal'
+    message: text('message').notNull(),
+    trace_id: text('trace_id'),
+    span_id: text('span_id'),
+    request_id: text('request_id'),
+    user_id: text('user_id'),
+    logger: text('logger'),
+    source_file: text('source_file'),
+    source_line: integer('source_line'),
+    duration_ms: numeric('duration_ms', { precision: 14, scale: 3 }),
+    fields: jsonb('fields').default('{}'),
+    search_vector: text('search_vector'),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    ts_idx: index('log_entries_ts_idx').on(table.timestamp),
+    service_ts_idx: index('log_entries_service_ts_idx').on(table.service_name, table.timestamp),
+    level_ts_idx: index('log_entries_level_ts_idx').on(table.level, table.timestamp),
+    env_ts_idx: index('log_entries_env_ts_idx').on(table.environment, table.timestamp),
+    trace_id_idx: index('log_entries_trace_id_idx').on(table.trace_id),
+    request_id_idx: index('log_entries_request_id_idx').on(table.request_id),
+    fields_gin_idx: index('log_entries_fields_gin_idx').using('gin', table.fields),
+    search_idx: index('log_entries_search_idx').using(
+      'gin',
+      sql`to_tsvector('simple', concat_ws(' ', ${table.message}, ${table.service_name}, ${table.logger}))`,
+    ),
+  }),
+);
+
+export type LogEntry = typeof logEntries.$inferSelect;
+export type NewLogEntry = typeof logEntries.$inferInsert;
+
+// ---------------------------------------------------------------------------
+// Observability: alerting system (#551)
+// ---------------------------------------------------------------------------
+
+export const alertRules = pgTable(
+  'alert_rules',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    description: text('description'),
+    severity: text('severity').notNull().default('warning'), // 'info' | 'warning' | 'critical' | 'page'
+    metric_name: text('metric_name'),
+    condition: text('condition').notNull(), // serialized query/expression
+    threshold: numeric('threshold', { precision: 20, scale: 6 }),
+    comparison: text('comparison').notNull().default('gt'), // 'gt' | 'gte' | 'lt' | 'lte' | 'eq' | 'ne'
+    evaluation_window_secs: integer('evaluation_window_secs').notNull().default(60),
+    evaluation_interval_secs: integer('evaluation_interval_secs').notNull().default(15),
+    for_duration_secs: integer('for_duration_secs').notNull().default(0),
+    labels: jsonb('labels').default('{}'),
+    annotations: jsonb('annotations').default('{}'),
+    runbook_id: text('runbook_id'),
+    enabled: boolean('enabled').notNull().default(true),
+    environment: text('environment').notNull().default('production'),
+    created_by: text('created_by'),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    name_idx: uniqueIndex('alert_rules_name_idx').on(table.name),
+    enabled_idx: index('alert_rules_enabled_idx').on(table.enabled),
+    severity_idx: index('alert_rules_severity_idx').on(table.severity),
+    metric_idx: index('alert_rules_metric_idx').on(table.metric_name),
+  }),
+);
+
+export const alertInstances = pgTable(
+  'alert_instances',
+  {
+    id: text('id').primaryKey(),
+    rule_id: text('rule_id')
+      .notNull()
+      .references(() => alertRules.id, { onDelete: 'cascade' }),
+    fingerprint: text('fingerprint').notNull(),
+    status: text('status').notNull().default('firing'), // 'firing' | 'resolved' | 'acknowledged' | 'silenced'
+    severity: text('severity').notNull(),
+    value: numeric('value', { precision: 20, scale: 6 }),
+    labels: jsonb('labels').default('{}'),
+    annotations: jsonb('annotations').default('{}'),
+    started_at: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+    resolved_at: timestamp('resolved_at', { withTimezone: true }),
+    acknowledged_at: timestamp('acknowledged_at', { withTimezone: true }),
+    acknowledged_by: text('acknowledged_by'),
+    last_notified_at: timestamp('last_notified_at', { withTimezone: true }),
+    notification_count: integer('notification_count').notNull().default(0),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    rule_idx: index('alert_instances_rule_idx').on(table.rule_id),
+    fingerprint_idx: index('alert_instances_fingerprint_idx').on(table.fingerprint),
+    status_idx: index('alert_instances_status_idx').on(table.status),
+    started_at_idx: index('alert_instances_started_at_idx').on(table.started_at),
+    status_fingerprint_idx: index('alert_instances_status_fingerprint_idx').on(
+      table.status,
+      table.fingerprint,
+    ),
+  }),
+);
+
+export const alertRoutingRules = pgTable(
+  'alert_routing_rules',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    priority: integer('priority').notNull().default(0),
+    match_labels: jsonb('match_labels').default('{}'),
+    match_severity: text('match_severity'),
+    channel: text('channel').notNull(), // 'slack' | 'pagerduty' | 'sms' | 'email' | 'webhook'
+    target: text('target').notNull(),
+    enabled: boolean('enabled').notNull().default(true),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    priority_idx: index('alert_routing_rules_priority_idx').on(table.priority),
+    enabled_idx: index('alert_routing_rules_enabled_idx').on(table.enabled),
+  }),
+);
+
+export const alertEscalationPolicies = pgTable(
+  'alert_escalation_policies',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    rule_id: text('rule_id').references(() => alertRules.id, { onDelete: 'cascade' }),
+    steps: jsonb('steps').notNull().default('[]'), // array of { delaySecs, channel, target }
+    repeat_interval_secs: integer('repeat_interval_secs').default(0),
+    enabled: boolean('enabled').notNull().default(true),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    rule_idx: index('alert_escalation_policies_rule_idx').on(table.rule_id),
+  }),
+);
+
+export const alertSilences = pgTable(
+  'alert_silences',
+  {
+    id: text('id').primaryKey(),
+    matchers: jsonb('matchers').notNull().default('{}'),
+    reason: text('reason'),
+    created_by: text('created_by'),
+    starts_at: timestamp('starts_at', { withTimezone: true }).notNull().defaultNow(),
+    ends_at: timestamp('ends_at', { withTimezone: true }).notNull(),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    ends_at_idx: index('alert_silences_ends_at_idx').on(table.ends_at),
+    starts_at_idx: index('alert_silences_starts_at_idx').on(table.starts_at),
+  }),
+);
+
+export const alertCorrelations = pgTable(
+  'alert_correlations',
+  {
+    id: text('id').primaryKey(),
+    primary_alert_id: text('primary_alert_id')
+      .notNull()
+      .references(() => alertInstances.id, { onDelete: 'cascade' }),
+    related_alert_id: text('related_alert_id')
+      .notNull()
+      .references(() => alertInstances.id, { onDelete: 'cascade' }),
+    correlation_type: text('correlation_type').notNull().default('temporal'), // 'temporal' | 'causal' | 'topological'
+    score: numeric('score', { precision: 5, scale: 4 }),
+    details: jsonb('details').default('{}'),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    primary_idx: index('alert_correlations_primary_idx').on(table.primary_alert_id),
+    related_idx: index('alert_correlations_related_idx').on(table.related_alert_id),
+    pair_unique_idx: uniqueIndex('alert_correlations_pair_unique_idx').on(
+      table.primary_alert_id,
+      table.related_alert_id,
+      table.correlation_type,
+    ),
+  }),
+);
+
+export const alertRunbooks = pgTable(
+  'alert_runbooks',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    description: text('description'),
+    steps: jsonb('steps').notNull().default('[]'),
+    automation: jsonb('automation').default('{}'),
+    created_by: text('created_by'),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    name_idx: uniqueIndex('alert_runbooks_name_idx').on(table.name),
+  }),
+);
+
+export const alertNotifications = pgTable(
+  'alert_notifications',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    alert_id: text('alert_id')
+      .notNull()
+      .references(() => alertInstances.id, { onDelete: 'cascade' }),
+    channel: text('channel').notNull(), // 'slack' | 'pagerduty' | 'sms' | 'email' | 'webhook'
+    target: text('target').notNull(),
+    status: text('status').notNull().default('pending'), // 'pending' | 'sent' | 'failed'
+    error: text('error'),
+    sent_at: timestamp('sent_at', { withTimezone: true }),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    alert_idx: index('alert_notifications_alert_idx').on(table.alert_id),
+    status_idx: index('alert_notifications_status_idx').on(table.status),
+  }),
+);
+
+export type AlertRule = typeof alertRules.$inferSelect;
+export type NewAlertRule = typeof alertRules.$inferInsert;
+export type AlertInstance = typeof alertInstances.$inferSelect;
+export type NewAlertInstance = typeof alertInstances.$inferInsert;
+export type AlertRoutingRule = typeof alertRoutingRules.$inferSelect;
+export type NewAlertRoutingRule = typeof alertRoutingRules.$inferInsert;
+export type AlertEscalationPolicy = typeof alertEscalationPolicies.$inferSelect;
+export type NewAlertEscalationPolicy = typeof alertEscalationPolicies.$inferInsert;
+export type AlertSilence = typeof alertSilences.$inferSelect;
+export type NewAlertSilence = typeof alertSilences.$inferInsert;
+export type AlertCorrelation = typeof alertCorrelations.$inferSelect;
+export type NewAlertCorrelation = typeof alertCorrelations.$inferInsert;
+export type AlertRunbook = typeof alertRunbooks.$inferSelect;
+export type NewAlertRunbook = typeof alertRunbooks.$inferInsert;
+export type AlertNotification = typeof alertNotifications.$inferSelect;
+export type NewAlertNotification = typeof alertNotifications.$inferInsert;
