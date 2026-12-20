@@ -35,6 +35,19 @@ export const ERROR_CODES = {
   INVALID_CREDENTIALS: 'INVALID_CREDENTIALS',
   TOKEN_EXPIRED: 'TOKEN_EXPIRED',
 
+  // Intrusion Detection & Prevention (IDS/IPS)
+  RATE_LIMITED: 'RATE_LIMITED',
+  IP_BLOCKED: 'IP_BLOCKED',
+  ACCOUNT_LOCKED: 'ACCOUNT_LOCKED',
+  CAPTCHA_REQUIRED: 'CAPTCHA_REQUIRED',
+  WAF_BLOCKED: 'WAF_BLOCKED',
+  SUSPICIOUS_REQUEST: 'SUSPICIOUS_REQUEST',
+
+  // Zero-Trust Authorization
+  SERVICE_AUTH_FAILED: 'SERVICE_AUTH_FAILED',
+  POLICY_DENIED: 'POLICY_DENIED',
+  SEGMENT_ACCESS_DENIED: 'SEGMENT_ACCESS_DENIED',
+
   // Admin/Oracle Errors
   ADMIN_ONLY: 'ADMIN_ONLY',
   ORACLE_ONLY: 'ORACLE_ONLY',
@@ -94,6 +107,19 @@ export const ERROR_CODE_DESCRIPTIONS: Record<ErrorCode, string> = {
   FORBIDDEN: 'User does not have permission to access this resource',
   INVALID_CREDENTIALS: 'Provided credentials are invalid',
   TOKEN_EXPIRED: 'Authentication token has expired',
+
+  // Intrusion Detection & Prevention
+  RATE_LIMITED: 'Request rate limit exceeded; retry after the indicated delay',
+  IP_BLOCKED: 'The client IP address has been blocked by the intrusion prevention system',
+  ACCOUNT_LOCKED: 'The account is temporarily locked due to suspicious activity',
+  CAPTCHA_REQUIRED: 'A CAPTCHA challenge must be completed before proceeding',
+  WAF_BLOCKED: 'The request was blocked by a web application firewall rule',
+  SUSPICIOUS_REQUEST: 'The request was flagged as anomalous or malicious',
+
+  // Zero-Trust Authorization
+  SERVICE_AUTH_FAILED: 'Service-to-service authentication failed',
+  POLICY_DENIED: 'Access denied by zero-trust policy evaluation',
+  SEGMENT_ACCESS_DENIED: 'Access denied by network microsegmentation policy',
 
   // Admin/Oracle
   ADMIN_ONLY: 'This operation requires admin privileges',

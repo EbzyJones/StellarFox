@@ -1179,3 +1179,344 @@ export type WebhookSubscription = typeof webhookSubscriptions.$inferSelect;
 export type NewWebhookSubscription = typeof webhookSubscriptions.$inferInsert;
 export type WebhookDelivery = typeof webhookDeliveries.$inferSelect;
 export type NewWebhookDelivery = typeof webhookDeliveries.$inferInsert;
+
+// ============================================================================
+// Security: Intrusion Detection & Prevention (#544)
+// ============================================================================
+
+/** Detected security events (anomalous traffic, DDoS, brute force, SQLi, XSS, etc.) */
+export const securityEvents = pgTable(
+  'security_events',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    event_type: text('event_type').notNull(), // 'anomalous_traffic' | 'ddos' | 'brute_force' | 'sql_injection' | 'xss' | 'api_abuse' | 'geo_anomaly' | 'device_mismatch'
+    severity: text('severity').notNull().default('medium'), // 'low' | 'medium' | 'high' | 'critical'
+    source_ip: text('source_ip'),
+    user_id: text('user_id'),
+    endpoint: text('endpoint'),
+    method: text('method'),
+    user_agent: text('user_agent'),
+    country: text('country'),
+    device_fingerprint: text('device_fingerprint'),
+    detection_latency_ms: integer('detection_latency_ms'),
+    action_taken: text('action_taken'), // 'none' | 'rate_limited' | 'ip_blocked' | 'captcha_challenge' | 'locked_out' | 'waf_blocked'
+    details: jsonb('details').default('{}'),
+    resolved: boolean('resolved').notNull().default(false),
+    resolved_at: timestamp('resolved_at', { withTimezone: true }),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    event_type_idx: index('security_events_event_type_idx').on(table.eventType),
+    severity_idx: index('security_events_severity_idx').on(table.severity),
+    source_ip_idx: index('security_events_source_ip_idx').on(table.sourceIp),
+    user_id_idx: index('security_events_user_id_idx').on(table.userId),
+    created_at_idx: index('security_events_created_at_idx').on(table.createdAt),
+    unresolved_idx: index('security_events_unresolved_idx').on(table.resolved, table.createdAt),
+  }),
+);
+
+/** IP blocklist entries (temporary or permanent blocks) */
+export const ipBlocklist = pgTable(
+  'ip_blocklist',
+  {
+    id: serial('id').primaryKey(),
+    ip_address: text('ip_address').notNull(),
+    reason: text('reason').notNull(),
+    blocked_by: text('blocked_by').notNull().default('system'),
+    expires_at: timestamp('expires_at', { withTimezone: true }),
+    is_active: boolean('is_active').notNull().default(true),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    ip_address_idx: index('ip_blocklist_ip_address_idx').on(table.ipAddress),
+    active_idx: index('ip_blocklist_active_idx').on(table.isActive, table.expiresAt),
+  }),
+);
+
+/** WAF rules for request filtering */
+export const wafRules = pgTable(
+  'waf_rules',
+  {
+    id: serial('id').primaryKey(),
+    name: text('name').notNull(),
+    description: text('description'),
+    rule_type: text('rule_type').notNull(), // 'sqli' | 'xss' | 'path_traversal' | 'rate_limit' | 'custom'
+    pattern: text('pattern').notNull(),
+    action: text('action').notNull().default('block'), // 'block' | 'log' | 'challenge'
+    priority: integer('priority').notNull().default(100),
+    is_enabled: boolean('is_enabled').notNull().default(true),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    name_idx: uniqueIndex('waf_rules_name_idx').on(table.name),
+    enabled_priority_idx: index('waf_rules_enabled_priority_idx').on(table.isEnabled, table.priority),
+  }),
+);
+
+// ============================================================================
+// Security: Zero-Trust Network Architecture (#545)
+// ============================================================================
+
+/** Registered service identities for service-to-service authentication */
+export const serviceIdentities = pgTable(
+  'service_identities',
+  {
+    id: text('id').primaryKey(),
+    service_name: text('service_name').notNull(),
+    namespace: text('namespace').notNull().default('default'),
+    public_key: text('public_key').notNull(),
+    certificate_pem: text('certificate_pem'),
+    certificate_expires_at: timestamp('certificate_expires_at', { withTimezone: true }),
+    allowed_peers: jsonb('allowed_peers').default('[]'),
+    is_active: boolean('is_active').notNull().default(true),
+    last_seen_at: timestamp('last_seen_at', { withTimezone: true }),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    service_name_idx: uniqueIndex('service_identities_service_name_idx').on(table.serviceName),
+    active_idx: index('service_identities_active_idx').on(table.isActive),
+  }),
+);
+
+/** Short-lived service tokens issued to authenticated services */
+export const serviceTokens = pgTable(
+  'service_tokens',
+  {
+    id: text('id').primaryKey(),
+    service_identity_id: text('service_identity_id')
+      .notNull()
+      .references(() => serviceIdentities.id, { onDelete: 'cascade' }),
+    token_hash: text('token_hash').notNull(),
+    scopes: jsonb('scopes').default('[]'),
+    expires_at: timestamp('expires_at', { withTimezone: true }).notNull(),
+    revoked_at: timestamp('revoked_at', { withTimezone: true }),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    identity_idx: index('service_tokens_identity_idx').on(table.serviceIdentityId),
+    token_hash_idx: uniqueIndex('service_tokens_token_hash_idx').on(table.tokenHash),
+    expires_idx: index('service_tokens_expires_idx').on(table.expiresAt),
+  }),
+);
+
+/** Audit log of every access decision (zero-trust verify-every-access) */
+export const accessAuditLog = pgTable(
+  'access_audit_log',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    subject: text('subject').notNull(), // user id or service identity
+    subject_type: text('subject_type').notNull().default('user'), // 'user' | 'service'
+    action: text('action').notNull(),
+    resource: text('resource').notNull(),
+    source_ip: text('source_ip'),
+    allowed: boolean('allowed').notNull(),
+    reason: text('reason'),
+    policy_id: text('policy_id'),
+    metadata: jsonb('metadata').default('{}'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    subject_idx: index('access_audit_log_subject_idx').on(table.subject),
+    resource_idx: index('access_audit_log_resource_idx').on(table.resource),
+    allowed_idx: index('access_audit_log_allowed_idx').on(table.allowed),
+    created_at_idx: index('access_audit_log_created_at_idx').on(table.createdAt),
+  }),
+);
+
+// ============================================================================
+// Security: Awareness Training Program (#546)
+// ============================================================================
+
+/** Security training modules */
+export const trainingModules = pgTable(
+  'training_modules',
+  {
+    id: serial('id').primaryKey(),
+    code: text('code').notNull(),
+    title: text('title').notNull(),
+    description: text('description'),
+    category: text('category').notNull(), // 'phishing' | 'social_engineering' | 'secure_coding' | 'incident_response'
+    content_url: text('content_url'),
+    duration_minutes: integer('duration_minutes').default(30),
+    passing_score: integer('passing_score').notNull().default(80),
+    is_required: boolean('is_required').notNull().default(true),
+    is_active: boolean('is_active').notNull().default(true),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    code_idx: uniqueIndex('training_modules_code_idx').on(table.code),
+    category_idx: index('training_modules_category_idx').on(table.category),
+  }),
+);
+
+/** Per-user training completions */
+export const trainingCompletions = pgTable(
+  'training_completions',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    user_id: text('user_id').notNull(),
+    module_id: integer('module_id')
+      .notNull()
+      .references(() => trainingModules.id, { onDelete: 'cascade' }),
+    status: text('status').notNull().default('in_progress'), // 'in_progress' | 'completed' | 'failed'
+    score: integer('score'),
+    completed_at: timestamp('completed_at', { withTimezone: true }),
+    due_at: timestamp('due_at', { withTimezone: true }),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    user_module_idx: uniqueIndex('training_completions_user_module_idx').on(
+      table.userId,
+      table.moduleId,
+    ),
+    user_idx: index('training_completions_user_idx').on(table.userId),
+    status_idx: index('training_completions_status_idx').on(table.status),
+  }),
+);
+
+/** Simulated phishing campaign results */
+export const phishingCampaignResults = pgTable(
+  'phishing_campaign_results',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    campaign_id: text('campaign_id').notNull(),
+    user_id: text('user_id').notNull(),
+    template: text('template').notNull(),
+    sent_at: timestamp('sent_at', { withTimezone: true }).notNull().defaultNow(),
+    opened: boolean('opened').notNull().default(false),
+    clicked: boolean('clicked').notNull().default(false),
+    reported: boolean('reported').notNull().default(false),
+    credentials_entered: boolean('credentials_entered').notNull().default(false),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    campaign_idx: index('phishing_campaign_results_campaign_idx').on(table.campaignId),
+    user_idx: index('phishing_campaign_results_user_idx').on(table.userId),
+    sent_at_idx: index('phishing_campaign_results_sent_at_idx').on(table.sentAt),
+  }),
+);
+
+/** Security knowledge test scores */
+export const knowledgeTestScores = pgTable(
+  'knowledge_test_scores',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    user_id: text('user_id').notNull(),
+    test_id: text('test_id').notNull(),
+    score: integer('score').notNull(),
+    passed: boolean('passed').notNull(),
+    taken_at: timestamp('taken_at', { withTimezone: true }).notNull().defaultNow(),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    user_idx: index('knowledge_test_scores_user_idx').on(table.userId),
+    test_idx: index('knowledge_test_scores_test_idx').on(table.testId),
+    taken_at_idx: index('knowledge_test_scores_taken_at_idx').on(table.takenAt),
+  }),
+);
+
+// ============================================================================
+// Security: Penetration Testing Framework (#547)
+// ============================================================================
+
+/** Penetration test runs */
+export const pentestRuns = pgTable(
+  'pentest_runs',
+  {
+    id: text('id').primaryKey(),
+    scope: text('scope').notNull(), // 'network' | 'application' | 'infrastructure' | 'social_engineering'
+    status: text('status').notNull().default('pending'), // 'pending' | 'running' | 'completed' | 'failed'
+    triggered_by: text('triggered_by').notNull().default('scheduler'),
+    started_at: timestamp('started_at', { withTimezone: true }).defaultNow(),
+    completed_at: timestamp('completed_at', { withTimezone: true }),
+    summary: jsonb('summary').default('{}'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    scope_idx: index('pentest_runs_scope_idx').on(table.scope),
+    status_idx: index('pentest_runs_status_idx').on(table.status),
+    started_at_idx: index('pentest_runs_started_at_idx').on(table.startedAt),
+  }),
+);
+
+/** Findings discovered during penetration tests */
+export const pentestFindings = pgTable(
+  'pentest_findings',
+  {
+    id: text('id').primaryKey(),
+    run_id: text('run_id')
+      .notNull()
+      .references(() => pentestRuns.id, { onDelete: 'cascade' }),
+    title: text('title').notNull(),
+    description: text('description'),
+    severity: text('severity').notNull(), // 'critical' | 'high' | 'medium' | 'low' | 'info'
+    category: text('category').notNull(), // 'network' | 'application' | 'infrastructure' | 'social_engineering'
+    affected_component: text('affected_component'),
+    evidence: text('evidence'),
+    cvss_score: numeric('cvss_score', { precision: 4, scale: 1 }),
+    status: text('status').notNull().default('open'), // 'open' | 'in_progress' | 'remediated' | 'accepted_risk' | 'false_positive'
+    detected_at: timestamp('detected_at', { withTimezone: true }).notNull().defaultNow(),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    run_idx: index('pentest_findings_run_idx').on(table.runId),
+    severity_idx: index('pentest_findings_severity_idx').on(table.severity),
+    status_idx: index('pentest_findings_status_idx').on(table.status),
+  }),
+);
+
+/** Remediation tracking for pentest findings */
+export const remediationTracking = pgTable(
+  'remediation_tracking',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    finding_id: text('finding_id')
+      .notNull()
+      .references(() => pentestFindings.id, { onDelete: 'cascade' }),
+    owner: text('owner'),
+    status: text('status').notNull().default('open'), // 'open' | 'in_progress' | 'verified' | 'closed'
+    due_date: date('due_date'),
+    remediation_plan: text('remediation_plan'),
+    verified_at: timestamp('verified_at', { withTimezone: true }),
+    verified_by: text('verified_by'),
+    notes: text('notes'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    finding_idx: index('remediation_tracking_finding_idx').on(table.findingId),
+    status_idx: index('remediation_tracking_status_idx').on(table.status),
+    due_date_idx: index('remediation_tracking_due_date_idx').on(table.dueDate),
+  }),
+);
+
+export type SecurityEvent = typeof securityEvents.$inferSelect;
+export type NewSecurityEvent = typeof securityEvents.$inferInsert;
+export type IpBlocklistEntry = typeof ipBlocklist.$inferSelect;
+export type NewIpBlocklistEntry = typeof ipBlocklist.$inferInsert;
+export type WafRule = typeof wafRules.$inferSelect;
+export type NewWafRule = typeof wafRules.$inferInsert;
+export type ServiceIdentity = typeof serviceIdentities.$inferSelect;
+export type NewServiceIdentity = typeof serviceIdentities.$inferInsert;
+export type ServiceToken = typeof serviceTokens.$inferSelect;
+export type NewServiceToken = typeof serviceTokens.$inferInsert;
+export type AccessAuditLogEntry = typeof accessAuditLog.$inferSelect;
+export type NewAccessAuditLogEntry = typeof accessAuditLog.$inferInsert;
+export type TrainingModule = typeof trainingModules.$inferSelect;
+export type NewTrainingModule = typeof trainingModules.$inferInsert;
+export type TrainingCompletion = typeof trainingCompletions.$inferSelect;
+export type NewTrainingCompletion = typeof trainingCompletions.$inferInsert;
+export type PhishingCampaignResult = typeof phishingCampaignResults.$inferSelect;
+export type NewPhishingCampaignResult = typeof phishingCampaignResults.$inferInsert;
+export type KnowledgeTestScore = typeof knowledgeTestScores.$inferSelect;
+export type NewKnowledgeTestScore = typeof knowledgeTestScores.$inferInsert;
+export type PentestRun = typeof pentestRuns.$inferSelect;
+export type NewPentestRun = typeof pentestRuns.$inferInsert;
+export type PentestFinding = typeof pentestFindings.$inferSelect;
+export type NewPentestFinding = typeof pentestFindings.$inferInsert;
+export type RemediationTracking = typeof remediationTracking.$inferSelect;
+export type NewRemediationTracking = typeof remediationTracking.$inferInsert;

@@ -387,6 +387,102 @@ export const eventLoopLagMs = new Gauge({
   help: 'Event loop lag in milliseconds',
 });
 
+// ════════════════════════════════════════════════════════════════════════════
+// ── Security Metrics: IDS / IPS ───────────────────────────────────────────────
+// ════════════════════════════════════════════════════════════════════════════
+
+/** Counter tracking intrusion detections by attack type and severity. */
+export const securityDetectionsTotal = new Counter({
+  name: 'security_detections_total',
+  help: 'Total number of intrusion detection events',
+  labelNames: ['attack_type', 'severity'] as const,
+});
+
+/** Counter tracking prevention actions taken by the IPS. */
+export const securityPreventionActionsTotal = new Counter({
+  name: 'security_prevention_actions_total',
+  help: 'Total number of prevention actions taken',
+  labelNames: ['action', 'attack_type'] as const,
+});
+
+/** Histogram tracking detection latency in seconds (target: < 0.1s). */
+export const securityDetectionLatency = new Histogram({
+  name: 'security_detection_latency_seconds',
+  help: 'Latency of intrusion detection in seconds',
+  labelNames: ['attack_type'] as const,
+  buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1],
+});
+
+/** Gauge tracking the number of currently blocked IP addresses. */
+export const securityBlockedIpsGauge = new Gauge({
+  name: 'security_blocked_ips',
+  help: 'Number of IP addresses currently blocked',
+});
+
+/** Counter tracking CAPTCHA challenges issued and their outcomes. */
+export const securityCaptchaChallengesTotal = new Counter({
+  name: 'security_captcha_challenges_total',
+  help: 'Total number of CAPTCHA challenges issued',
+  labelNames: ['outcome'] as const,
+});
+
+/** Counter tracking account lockouts triggered by brute-force protection. */
+export const securityLockoutsTotal = new Counter({
+  name: 'security_lockouts_total',
+  help: 'Total number of account lockouts triggered',
+  labelNames: ['reason'] as const,
+});
+
+/** Counter tracking WAF rule matches. */
+export const securityWafRuleMatchesTotal = new Counter({
+  name: 'security_waf_rule_matches_total',
+  help: 'Total number of WAF rule matches',
+  labelNames: ['rule', 'action'] as const,
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// ── Security Metrics: Zero Trust ──────────────────────────────────────────────
+// ════════════════════════════════════════════════════════════════════════════
+
+/** Counter tracking zero-trust access decisions. */
+export const zeroTrustAccessDecisionsTotal = new Counter({
+  name: 'zero_trust_access_decisions_total',
+  help: 'Total number of zero-trust access decisions',
+  labelNames: ['decision', 'service'] as const,
+});
+
+/** Counter tracking service-to-service authentication attempts. */
+export const zeroTrustServiceAuthTotal = new Counter({
+  name: 'zero_trust_service_auth_total',
+  help: 'Total number of service-to-service authentication attempts',
+  labelNames: ['result'] as const,
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// ── Security Metrics: Awareness Training & Penetration Testing ────────────────
+// ════════════════════════════════════════════════════════════════════════════
+
+/** Gauge tracking the latest security awareness training pass rate (percentage). */
+export const securityTrainingPassRate = new Gauge({
+  name: 'security_training_pass_rate_percent',
+  help: 'Pass rate of the latest security awareness training test (percentage)',
+  labelNames: ['module'] as const,
+});
+
+/** Counter tracking simulated phishing campaign outcomes. */
+export const securityPhishingSimulationTotal = new Counter({
+  name: 'security_phishing_simulation_total',
+  help: 'Total number of simulated phishing campaign outcomes',
+  labelNames: ['outcome'] as const,
+});
+
+/** Gauge tracking open penetration test findings by severity and status. */
+export const pentestFindingsGauge = new Gauge({
+  name: 'pentest_findings',
+  help: 'Number of penetration test findings by severity and status',
+  labelNames: ['severity', 'status'] as const,
+});
+
 export type MetricsExportFormat = 'json' | 'csv';
 
 function escapeCsv(value: string): string {

@@ -33,6 +33,66 @@ You should receive a response within 48 hours. If you do not, please follow up t
 - We will notify you when the vulnerability is fixed
 - We will publicly acknowledge your responsible disclosure if you wish
 
+## Security Controls
+
+### Intrusion Detection and Prevention (IDS/IPS)
+
+BANKERCHANGER runs an intrusion detection and prevention system that inspects traffic and API usage in real time, with a detection latency target of under 100ms.
+
+**Detection**
+
+- Anomalous traffic and volumetric DDoS patterns
+- Brute-force and credential-stuffing attempts
+- SQL injection and cross-site scripting (XSS) payloads
+- Unusual API usage patterns (rate, sequence, and parameter anomalies)
+- Geographic anomalies (impossible travel, unexpected regions)
+- Device fingerprint mismatches
+
+**Prevention**
+
+- Rate limiting on authentication and API endpoints
+- Automatic IP blocking for confirmed malicious sources
+- CAPTCHA challenges on suspicious authentication flows
+- Account lockouts after repeated failed attempts
+- Web application firewall (WAF) rules for known attack signatures
+
+### Zero-Trust Network Architecture
+
+We follow a zero-trust model: no request is trusted based on network location alone.
+
+- **Microsegmentation** — workloads are isolated by network policy and only reachable through explicitly allowed paths
+- **Verify every access** — every request is authenticated and authorized, including service-to-service calls
+- **Least privilege** — services and operators receive the minimum permissions required for their function
+- **Encrypted communication** — all traffic in transit is encrypted
+- **Continuous monitoring** — access decisions and traffic are logged and audited
+- **Audit all access** — authentication, authorization, and administrative actions are recorded for review
+
+### Security Awareness Training Program
+
+All team members complete security awareness training on a quarterly cadence.
+
+**Curriculum**
+
+- Phishing and credential-harvesting awareness
+- Social engineering tactics and defenses
+- Secure coding practices
+- Incident response procedures and reporting
+
+**Measurement**
+
+- Awareness is measured through simulated attacks (e.g. phishing simulations) and security knowledge tests
+- Target: **95%+ pass rate** on security knowledge tests each quarter
+- Results are reviewed and training content is updated to address gaps
+
+### Penetration Testing Framework
+
+We maintain an automated penetration testing framework with testing performed at least quarterly.
+
+- **Coverage** — network, applications, infrastructure, and social engineering
+- **Findings** — all findings are documented with severity, evidence, and reproduction steps
+- **Remediation tracking** — each finding is assigned an owner and tracked to closure
+- **Continuous improvement** — test coverage and rules are updated after each cycle based on findings
+
 ## Preferred Languages
 
 We prefer all communications to be in English.

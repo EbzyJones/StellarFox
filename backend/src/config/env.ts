@@ -84,6 +84,84 @@ const envSchema = z.object({
   // disabling the matching node-cron jobs would run them twice. See queue/README.md
   // for the migration path.
   JOB_QUEUE_SCHEDULER_ENABLED: z.coerce.boolean().default(false),
+
+  // ── Intrusion Detection & Prevention (IDS/IPS) ──────────────────────────────
+  // Master switch for the detection/prevention pipeline. Disabled by default so
+  // local development and tests are not affected by blocking behaviour.
+  IDS_ENABLED: z.coerce.boolean().default(false),
+  // Hard budget for a single detection pass (ms). Must stay under 100ms.
+  IDS_DETECTION_LATENCY_BUDGET_MS: z.coerce.number().int().positive().max(100).default(100),
+  // How long an IP stays blocked after a prevention action (seconds).
+  IP_BLOCKLIST_TTL_SECONDS: z.coerce.number().int().positive().default(3600),
+  // Sliding window used for rate-limit / anomaly scoring (seconds).
+  IDS_RATE_WINDOW_SECONDS: z.coerce.number().int().positive().default(60),
+  // Max requests per window per IP before the rate limiter trips.
+  IDS_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(300),
+  // Failed-login threshold before an account/IP lockout is applied.
+  IDS_BRUTE_FORCE_THRESHOLD: z.coerce.number().int().positive().default(10),
+  // Lockout duration after brute-force detection (seconds).
+  IDS_LOCKOUT_DURATION_SECONDS: z.coerce.number().int().positive().default(900),
+  // Enable CAPTCHA challenges for suspicious traffic.
+  CAPTCHA_ENABLED: z.coerce.boolean().default(false),
+  // Secret used to verify CAPTCHA responses. Required when CAPTCHA_ENABLED is true.
+  CAPTCHA_SECRET: z.string().min(1).optional(),
+  // Enable WAF-style request rules (SQLi/XSS/path traversal signatures).
+  WAF_ENABLED: z.coerce.boolean().default(true),
+
+  // ── Zero-Trust Network Architecture ─────────────────────────────────────────
+  // Require service-to-service authentication on internal calls.
+  ZERO_TRUST_ENABLED: z.coerce.boolean().default(false),
+  // Secret used to sign/verify service-to-service tokens. Required when
+  // ZERO_TRUST_ENABLED is true.
+  SERVICE_TOKEN_SECRET: z.string().min(1).optional(),
+  // Lifetime of a service token (seconds).
+  SERVICE_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().default(300),
+  // Enforce mutual TLS on service-to-service connections.
+  MTLS_ENABLED: z.coerce.boolean().default(false),
+  // Comma-separated list of trusted CA / cert paths for mTLS verification.
+  MTLS_CA_CERT_PATH: z.string().optional(),
+  // Comma-separated list of allowed service identities (microsegmentation).
+  ZERO_TRUST_ALLOWED_SERVICES: z.string().default(''),
+  // Emit an audit record for every access decision.
+  ZERO_TRUST_AUDIT_ENABLED: z.coerce.boolean().default(true),
+
+  // ── Security Awareness Training ─────────────────────────────────────────────
+  // Minimum score (percentage) required to pass a security knowledge test.
+  TRAINING_PASS_THRESHOLD: z.coerce.number().int().min(0).max(100).default(95),
+  // How often training must be completed (days). Defaults to quarterly.
+  TRAINING_CADENCE_DAYS: z.coerce.number().int().positive().default(90),
+  // Enable simulated phishing / social-engineering campaigns.
+  TRAINING_SIMULATION_ENABLED: z.coerce.boolean().default(false),
+
+  // ── Penetration Testing Framework ───────────────────────────────────────────
+  // Cron expression for scheduled automated penetration tests (quarterly min).
+  PENTEST_SCHEDULE_CRON: z.string().min(1).default('0 2 1 */3 *'),
+  // Enable the automated penetration testing framework.
+  PENTEST_ENABLED: z.coerce.boolean().default(false),
+  // Days a finding may remain open before it is escalated.
+  PENTEST_REMEDIATION_SLA_DAYS: z.coerce.number().int().positive().default(30),
+}).superRefine((data, ctx) => {
+  if (data.CAPTCHA_ENABLED && !data.CAPTCHA_SECRET) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['CAPTCHA_SECRET'],
+      message: 'CAPTCHA_SECRET is required when CAPTCHA_ENABLED is true',
+    });
+  }
+  if (data.ZERO_TRUST_ENABLED && !data.SERVICE_TOKEN_SECRET) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['SERVICE_TOKEN_SECRET'],
+      message: 'SERVICE_TOKEN_SECRET is required when ZERO_TRUST_ENABLED is true',
+    });
+  }
+  if (data.MTLS_ENABLED && !data.MTLS_CA_CERT_PATH) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['MTLS_CA_CERT_PATH'],
+      message: 'MTLS_CA_CERT_PATH is required when MTLS_ENABLED is true',
+    });
+  }
 });
 
 export type Env = z.infer<typeof envSchema>;

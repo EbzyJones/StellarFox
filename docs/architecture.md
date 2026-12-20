@@ -11,6 +11,11 @@ This document describes the high-level system architecture, data flows, and key 
 - [Oracle Resolution Flow](#oracle-resolution-flow)
 - [Bet Placement Flow](#bet-placement-flow)
 - [Claim Payout Flow](#claim-payout-flow)
+- [Security Architecture](#security-architecture)
+- [Intrusion Detection and Prevention (IDS/IPS)](#intrusion-detection-and-prevention-idsips)
+- [Zero-Trust Network Architecture](#zero-trust-network-architecture)
+- [Security Awareness Training Program](#security-awareness-training-program)
+- [Penetration Testing Framework](#penetration-testing-framework)
 
 ## System Overview
 
@@ -44,6 +49,9 @@ graph LR
         WS[WebSocket Server]
         CR[Cron Jobs]
         MT[Metrics /metrics]
+        IDS[IDS/IPS Inspection Pipeline]
+        ZT[Zero-Trust Policy Engine]
+        AUD[Access Audit Log]
     end
 
     subgraph Data Stores
@@ -70,6 +78,13 @@ graph LR
     WS -->|Push| UI
     UI -->|HTTP| API
     UI -->|WS| WS
+    UI -->|HTTPS| IDS
+    IDS -->|Allow / Block| API
+    IDS -->|Blocklist| RD
+    API -->|Authorize| ZT
+    ZT -->|Policy Check| RD
+    API -->|Audit| AUD
+    AUD -->|Append| PG
     UI -->|Sign Tx| MC
     OR -->|Submit Report| API
     API -->|Resolve| MC
@@ -110,6 +125,8 @@ Express.js application providing:
 - **WebSocket** — Real-time activity feed for live market updates.
 - **Cron Jobs** — Auto-resolution, auto-lock, session/token cleanup.
 - **Metrics** — Prometheus counters and histograms on `/metrics`.
+- **IDS/IPS** — Inline request inspection, anomaly scoring, and automated blocking (see [Intrusion Detection and Prevention](#intrusion-detection-and-prevention-idsips)).
+- **Zero-Trust** — Per-request authorization, service-to-service mTLS, and access auditing (see [Zero-Trust Network Architecture](#zero-trust-network-architecture)).
 
 ### Frontend
 
@@ -337,3 +354,238 @@ sequenceDiagram
     API->>DB: Update bet status = claimed
     API-->>U: Confirmation via WebSocket
 ```
+
+## Security Architecture
+
+Security is enforced in depth across four complementary programs: an inline intrusion detection and prevention system, a zero-trust network model, a recurring security awareness training program, and an automated penetration testing framework. All four emit metrics and audit records that feed the same Prometheus and PostgreSQL observability stack described above.
+
+```mermaid
+graph LR
+    subgraph Edge
+        CL[Client]
+        WAF[WAF Rules]
+    end
+
+    subgraph Inspection
+        IDS[IDS/IPS Pipeline]
+        RL[Rate Limiter]
+        BL[IP Blocklist]
+    end
+
+    subgraph Services
+        API[REST API]
+        WS[WebSocket]
+        IX[Indexer]
+        CR[Cron Jobs]
+    end
+
+    subgraph Trust
+        ZT[Policy Engine]
+        MTLS[mTLS Mesh]
+        AUD[Audit Log]
+    end
+
+    CL -->|HTTPS| WAF
+    WAF --> IDS
+    IDS --> RL
+    IDS --> BL
+    IDS -->|Allow| API
+    IDS -->|Allow| WS
+    API <-->|mTLS| IX
+    API <-->|mTLS| CR
+    API --> ZT
+    WS --> ZT
+    IX --> ZT
+    CR --> ZT
+    ZT --> MTLS
+    API --> AUD
+    WS --> AUD
+    IX --> AUD
+    CR --> AUD
+```
+
+## Intrusion Detection and Prevention (IDS/IPS)
+
+Every inbound HTTP request and WebSocket upgrade passes through an inline inspection pipeline before reaching a route handler. The pipeline is synchronous and budgeted at **<100ms p99 detection latency**; slow or failing detectors degrade open (fail-safe) only for non-blocking detectors, while hard-block detectors fail closed.
+
+### Detection Pipeline
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant E as Edge / WAF
+    participant P as Inspection Pipeline
+    participant D as Detectors
+    participant R as Redis (state)
+    participant H as Route Handler
+    participant A as Audit Log
+
+    C->>E: HTTPS request
+    E->>P: Normalized request context
+    P->>P: Parse headers, body, query, fingerprint
+    par Parallel detectors (budget 100ms)
+        P->>D: SQL injection / XSS signatures
+        P->>D: Brute-force & credential stuffing
+        P->>D: Anomalous traffic & DDoS scoring
+        P->>D: Unusual API pattern detection
+        P->>D: Geo & device fingerprint checks
+    end
+    D->>R: Read/write sliding-window counters
+    R-->>D: Counters & reputation
+    D-->>P: Verdicts + risk score
+    alt Risk score >= block threshold
+        P->>R: Add IP / fingerprint to blocklist
+        P->>A: Record block event
+        P-->>C: 403 Forbidden
+    else Challenge required
+        P-->>C: CAPTCHA / step-up challenge
+    else Allowed
+        P->>H: Forward request
+        H-->>C: Response
+    end
+```
+
+### Detectors
+
+| Detector | Signal | Prevention Action |
+|----------|--------|-------------------|
+| **SQL injection** | Signature + tokenizer heuristics on query/body | Block request, WAF rule, alert |
+| **XSS attempts** | HTML/JS payload signatures, encoding anomalies | Block request, sanitize, alert |
+| **Brute force** | Failed auth attempts per IP/user/window | Temporary lockout, CAPTCHA, IP block |
+| **DDoS / anomalous traffic** | Request rate, concurrency, entropy, bot signals | Rate limiting, IP blocking, challenge |
+| **Unusual API patterns** | Endpoint sequence, enumeration, off-hours access | Throttle, step-up auth, alert |
+| **Geographic anomalies** | Impossible travel, sanctioned/high-risk regions | Challenge, block, alert |
+| **Device fingerprint mismatch** | Fingerprint vs. session/user history | Re-authentication, session revoke |
+
+### Prevention Controls
+
+- **Rate limiting** — Redis-backed sliding windows per IP, user, and route; tighter limits on auth and oracle endpoints.
+- **IP blocking** — Automatic blocklist entries with TTLs, plus manual admin blocks; enforced at the edge and in the pipeline.
+- **CAPTCHA** — Issued when risk score crosses the challenge threshold; successful challenge lowers the score.
+- **Account lockouts** — Progressive lockouts after repeated failed authentication, with unlock notifications.
+- **WAF rules** — Declarative rule set for known-bad signatures, path traversal, and protocol violations, versioned alongside the codebase.
+
+## Zero-Trust Network Architecture
+
+No request or service call is trusted based on network location. Every access is authenticated, authorized against least-privilege policy, encrypted in transit, and audited.
+
+### Principles
+
+| Principle | Implementation |
+|-----------|---------------|
+| **Verify every access** | Per-request identity (user JWT or service identity) validated before any handler runs |
+| **Least privilege** | Scoped roles and per-service allowlists; deny-by-default policies |
+| **Microsegmentation** | Services grouped into segments with explicit east-west allow rules only |
+| **Service-to-service auth** | Short-lived service tokens plus mutual TLS between API, indexer, and cron jobs |
+| **Encrypted communication** | TLS 1.2+ externally, mTLS internally; no plaintext cross-segment traffic |
+| **Continuous monitoring** | Policy decisions, denials, and anomalies streamed to metrics and alerts |
+| **Audit all access** | Append-only access audit log for every authenticated request and service call |
+
+### Microsegmentation
+
+```mermaid
+graph TB
+    subgraph DMZ["DMZ Segment"]
+        EDGE[Edge / WAF / IDS]
+    end
+
+    subgraph APP["Application Segment"]
+        API[REST API]
+        WS[WebSocket]
+    end
+
+    subgraph WORKER["Worker Segment"]
+        IX[Indexer]
+        CR[Cron Jobs]
+    end
+
+    subgraph DATA["Data Segment"]
+        PG[(PostgreSQL)]
+        RD[(Redis)]
+    end
+
+    EDGE -->|443 only| API
+    EDGE -->|443 only| WS
+    API -->|5432 mTLS| PG
+    API -->|6379 mTLS| RD
+    WS -->|6379 mTLS| RD
+    IX -->|5432 mTLS| PG
+    CR -->|5432 mTLS| PG
+    CR -->|6379 mTLS| RD
+```
+
+Cross-segment traffic is deny-by-default; only the edges shown above are permitted, and each is authenticated with mTLS and a scoped service identity.
+
+### Service-to-Service Authentication
+
+```mermaid
+sequenceDiagram
+    participant S as Calling Service
+    participant I as Identity Issuer
+    participant T as Target Service
+    participant A as Audit Log
+
+    S->>I: Request service token (mTLS client cert)
+    I->>I: Verify cert + service identity
+    I-->>S: Short-lived scoped token
+    S->>T: Request + token (mTLS)
+    T->>T: Verify mTLS peer + token scope
+    alt Authorized
+        T->>A: Record allow decision
+        T-->>S: Response
+    else Denied
+        T->>A: Record deny decision
+        T-->>S: 403 Forbidden
+    end
+```
+
+### Access Auditing
+
+Every authenticated request and service call writes an append-only audit record containing actor identity, target resource, action, decision (allow/deny), policy version, source segment, and correlation ID. Audit records are retained for compliance review and are queryable by security operators.
+
+## Security Awareness Training Program
+
+All team members complete security awareness training on a **quarterly** cadence. The program covers phishing, social engineering, secure coding, and incident response.
+
+| Component | Detail |
+|-----------|--------|
+| **Curriculum** | Phishing, social engineering, secure coding, incident response |
+| **Cadence** | Quarterly mandatory modules with completion tracking |
+| **Simulated attacks** | Scheduled phishing and social-engineering simulations to measure real-world awareness |
+| **Knowledge tests** | Post-training assessment; target **95%+ pass rate** across the team |
+| **Tracking** | Per-member completion, test scores, and simulation click/report rates recorded and reported to leadership |
+| **Remediation** | Members below the pass threshold retake the module and receive targeted follow-up |
+
+## Penetration Testing Framework
+
+An automated penetration testing framework runs on a **quarterly minimum** schedule and on demand, covering network, application, infrastructure, and social engineering surfaces.
+
+```mermaid
+sequenceDiagram
+    participant SCH as Scheduler (Cron)
+    participant PT as Pentest Orchestrator
+    participant SC as Scanners (network/app/infra)
+    participant SE as Social Engineering Simulator
+    participant DB as Findings Store
+    participant TR as Remediation Tracker
+
+    SCH->>PT: Trigger quarterly / on-demand run
+    PT->>SC: Execute network, application, infra scans
+    PT->>SE: Execute phishing / social-engineering simulation
+    SC-->>PT: Raw findings
+    SE-->>PT: Awareness results
+    PT->>PT: Deduplicate, score, and classify findings
+    PT->>DB: Persist findings with severity and evidence
+    PT->>TR: Open remediation tickets
+    TR->>TR: Track owner, due date, status
+    TR-->>PT: Verify fixes on re-test
+    PT->>DB: Close findings and record continuous-improvement notes
+```
+
+| Capability | Detail |
+|-----------|--------|
+| **Coverage** | Network, applications, infrastructure, social engineering |
+| **Scheduling** | Quarterly minimum, plus on-demand and post-incident runs |
+| **Findings** | Documented with severity, evidence, affected asset, and reproduction steps |
+| **Remediation tracking** | Every finding has an owner, due date, and status; fixes are verified by re-test |
+| **Continuous improvement** | Findings feed back into WAF rules, IDS signatures, and training content |

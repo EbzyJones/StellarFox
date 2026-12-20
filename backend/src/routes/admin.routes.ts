@@ -3,6 +3,21 @@ import { AppError } from '../utils/AppError';
 import { flagDispute, investigateDispute, cancelMarket, resolveDispute, listDisputes, processRefunds, bulkPause, bulkCancel, bulkUpdate } from '../api/controllers/AdminController';
 import { flagDispute, investigateDispute, cancelMarket, resolveDispute, listDisputes, processRefunds, bulkPause, bulkCancel, deleteMarket } from '../api/controllers/AdminController';
 import {
+  scheduleTraining,
+  listTrainingSchedules,
+  recordTrainingCompletion,
+  getTrainingCompletionReport,
+  launchPhishingSimulation,
+  listPhishingSimulations,
+  getPhishingSimulationResults,
+  getKnowledgeTestPassRate,
+  triggerPentestRun,
+  listPentestRuns,
+  listPentestFindings,
+  updateFindingRemediation,
+  generatePentestReport,
+} from '../api/controllers/SecurityComplianceController';
+import {
   logExportAudit,
   streamUsersExport,
   streamTradesExport,
@@ -548,6 +563,366 @@ router.post('/oracle/refresh-whitelist', requireAdmin, async (_req: Request, res
   } catch (err) {
     next(err);
   }
+});
+
+/**
+ * @swagger
+ * /admin/security/training/schedules:
+ *   post:
+ *     summary: Create a quarterly security awareness training schedule (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [quarter, year, topics]
+ *             properties:
+ *               quarter:
+ *                 type: integer
+ *                 enum: [1, 2, 3, 4]
+ *               year:
+ *                 type: integer
+ *               topics:
+ *                 type: array
+ *                 items:
+ *                   type: string
+ *                   enum: [phishing, social_engineering, secure_coding, incident_response]
+ *               dueAt:
+ *                 type: string
+ *                 format: date-time
+ *     responses:
+ *       201:
+ *         description: Training schedule created
+ *       400:
+ *         description: Invalid request
+ *       401:
+ *         description: Unauthorized
+ */
+router.post('/security/training/schedules', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try { await scheduleTraining(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/security/training/schedules:
+ *   get:
+ *     summary: List security awareness training schedules (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: List of training schedules
+ *       401:
+ *         description: Unauthorized
+ */
+router.get('/security/training/schedules', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try { await listTrainingSchedules(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/security/training/completions:
+ *   post:
+ *     summary: Record a user's training completion (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [scheduleId, userId, passed]
+ *             properties:
+ *               scheduleId:
+ *                 type: string
+ *               userId:
+ *                 type: string
+ *               passed:
+ *                 type: boolean
+ *               score:
+ *                 type: number
+ *     responses:
+ *       201:
+ *         description: Completion recorded
+ *       400:
+ *         description: Invalid request
+ *       401:
+ *         description: Unauthorized
+ */
+router.post('/security/training/completions', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try { await recordTrainingCompletion(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/security/training/completions/report:
+ *   get:
+ *     summary: Get training completion and knowledge test pass-rate report (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Completion and pass-rate report
+ *       401:
+ *         description: Unauthorized
+ */
+router.get('/security/training/completions/report', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try { await getTrainingCompletionReport(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/security/training/knowledge-tests/pass-rate:
+ *   get:
+ *     summary: Get security knowledge test pass rate (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Pass-rate metrics
+ *       401:
+ *         description: Unauthorized
+ */
+router.get('/security/training/knowledge-tests/pass-rate', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try { await getKnowledgeTestPassRate(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/security/phishing/simulations:
+ *   post:
+ *     summary: Launch a simulated phishing campaign (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [name, templateId]
+ *             properties:
+ *               name:
+ *                 type: string
+ *               templateId:
+ *                 type: string
+ *               targetUserIds:
+ *                 type: array
+ *                 items:
+ *                   type: string
+ *     responses:
+ *       201:
+ *         description: Simulation launched
+ *       400:
+ *         description: Invalid request
+ *       401:
+ *         description: Unauthorized
+ */
+router.post('/security/phishing/simulations', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try { await launchPhishingSimulation(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/security/phishing/simulations:
+ *   get:
+ *     summary: List simulated phishing campaigns (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: List of simulations
+ *       401:
+ *         description: Unauthorized
+ */
+router.get('/security/phishing/simulations', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try { await listPhishingSimulations(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/security/phishing/simulations/{simulationId}/results:
+ *   get:
+ *     summary: Get results for a simulated phishing campaign (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: simulationId
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: Simulation results
+ *       401:
+ *         description: Unauthorized
+ *       404:
+ *         description: Simulation not found
+ */
+router.get('/security/phishing/simulations/:simulationId/results', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try { await getPhishingSimulationResults(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/security/pentest/runs:
+ *   post:
+ *     summary: Trigger a penetration test run (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [scope]
+ *             properties:
+ *               scope:
+ *                 type: array
+ *                 items:
+ *                   type: string
+ *                   enum: [network, applications, infrastructure, social_engineering]
+ *               scheduledFor:
+ *                 type: string
+ *                 format: date-time
+ *     responses:
+ *       202:
+ *         description: Pentest run queued
+ *       400:
+ *         description: Invalid request
+ *       401:
+ *         description: Unauthorized
+ */
+router.post('/security/pentest/runs', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try { await triggerPentestRun(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/security/pentest/runs:
+ *   get:
+ *     summary: List penetration test runs (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: List of pentest runs
+ *       401:
+ *         description: Unauthorized
+ */
+router.get('/security/pentest/runs', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try { await listPentestRuns(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/security/pentest/findings:
+ *   get:
+ *     summary: List penetration test findings (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: runId
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: status
+ *         schema:
+ *           type: string
+ *           enum: [open, in_progress, remediated, accepted_risk]
+ *     responses:
+ *       200:
+ *         description: List of findings
+ *       401:
+ *         description: Unauthorized
+ */
+router.get('/security/pentest/findings', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try { await listPentestFindings(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/security/pentest/findings/{findingId}/remediation:
+ *   patch:
+ *     summary: Update remediation status of a pentest finding (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: findingId
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [status]
+ *             properties:
+ *               status:
+ *                 type: string
+ *                 enum: [open, in_progress, remediated, accepted_risk]
+ *               notes:
+ *                 type: string
+ *     responses:
+ *       200:
+ *         description: Remediation status updated
+ *       400:
+ *         description: Invalid request
+ *       401:
+ *         description: Unauthorized
+ *       404:
+ *         description: Finding not found
+ */
+router.patch('/security/pentest/findings/:findingId/remediation', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try { await updateFindingRemediation(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/security/pentest/runs/{runId}/report:
+ *   get:
+ *     summary: Generate a penetration test report (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: runId
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: Pentest report
+ *       401:
+ *         description: Unauthorized
+ *       404:
+ *         description: Run not found
+ */
+router.get('/security/pentest/runs/:runId/report', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try { await generatePentestReport(req, res); } catch (err) { next(err); }
 });
 
 export default router;

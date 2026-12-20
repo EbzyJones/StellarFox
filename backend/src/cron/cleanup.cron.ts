@@ -7,6 +7,8 @@ import {
   softDeleteOldNotifications,
   archiveFailedDistributions,
   cleanupOldBlockchainEvents,
+  runQuarterlySecurityTrainingCampaign,
+  runQuarterlyPenetrationTest,
 } from '../services/cron.service';
 import { withDistributedLock } from '../utils/distributedLock';
 
@@ -70,5 +72,29 @@ export function startCleanupCron(): void {
 
   cron.schedule('0 4 * * *', cleanupBlockchainEventsWithLock);
 
-  logger.info('Cleanup cron jobs scheduled (sessions/tokens: hourly, notifications: daily, distributions/blockchain-events: weekly/daily)');
+  // Quarterly (Jan/Apr/Jul/Oct, 1st at 05:00) — security awareness training campaign
+  // Dispatches quarterly training modules (phishing, social engineering, secure coding,
+  // incident response) and schedules simulated phishing attacks for awareness measurement.
+  // Lock TTL: 6 hours (longer than the campaign dispatch window)
+  const securityTrainingCampaignWithLock = withDistributedLock('securityTrainingCampaign', 6 * 60 * 60, async () => {
+    const result = await runQuarterlySecurityTrainingCampaign();
+    logger.info({ ...result }, 'securityTrainingCampaign: completed');
+  });
+
+  cron.schedule('0 5 1 1,4,7,10 *', securityTrainingCampaignWithLock);
+
+  // Quarterly (Jan/Apr/Jul/Oct, 1st at 06:00) — automated penetration test run
+  // Covers network, application, infrastructure and social engineering test scopes,
+  // records findings for remediation tracking and continuous improvement.
+  // Lock TTL: 12 hours (longer than the automated test run window)
+  const penetrationTestWithLock = withDistributedLock('penetrationTest', 12 * 60 * 60, async () => {
+    const result = await runQuarterlyPenetrationTest();
+    logger.info({ ...result }, 'penetrationTest: completed');
+  });
+
+  cron.schedule('0 6 1 1,4,7,10 *', penetrationTestWithLock);
+
+  logger.info(
+    'Cleanup cron jobs scheduled (sessions/tokens: hourly, notifications: daily, distributions/blockchain-events: weekly/daily, security-training/penetration-test: quarterly)',
+  );
 }

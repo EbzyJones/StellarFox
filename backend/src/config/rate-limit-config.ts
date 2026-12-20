@@ -33,6 +33,242 @@ export interface RateLimitContext {
 }
 
 /**
+ * IDS/IPS and WAF configuration
+ *
+ * Tunable per environment. All detection thresholds are expressed so that
+ * detection can complete well under the 100ms latency budget.
+ */
+export interface IntrusionDetectionConfig {
+  /** Master switch for attack detection */
+  enabled: boolean;
+  /** Maximum time allowed for a detection pass (ms) */
+  detectionLatencyBudgetMs: number;
+
+  /** Brute-force detection thresholds */
+  bruteForce: {
+    /** Failed attempts within the window before flagging */
+    failureThreshold: number;
+    /** Sliding window for counting failures (ms) */
+    windowMs: number;
+    /** Lockout duration after threshold is exceeded (ms) */
+    lockoutDurationMs: number;
+    /** Escalating lockout multiplier for repeat offenders */
+    lockoutEscalationFactor: number;
+    /** Maximum lockout duration (ms) */
+    maxLockoutDurationMs: number;
+    /** Paths monitored for brute-force attempts */
+    monitoredPaths: string[];
+  };
+
+  /** DDoS / volumetric burst detection */
+  ddos: {
+    /** Requests per IP within the burst window before flagging */
+    burstThreshold: number;
+    /** Burst measurement window (ms) */
+    burstWindowMs: number;
+    /** Global requests per second across all clients before flagging */
+    globalRpsThreshold: number;
+    /** Connection count per IP before flagging */
+    maxConnectionsPerIp: number;
+    /** Duration of temporary IP block after DDoS detection (ms) */
+    blockDurationMs: number;
+  };
+
+  /** CAPTCHA challenge thresholds */
+  captcha: {
+    enabled: boolean;
+    /** Suspicion score (0-100) at which a CAPTCHA is required */
+    challengeScoreThreshold: number;
+    /** Number of requests allowed before challenge on sensitive paths */
+    requestsBeforeChallenge: number;
+    /** How long a solved challenge remains valid (ms) */
+    challengeTtlMs: number;
+    /** Paths that always require a challenge when suspicious */
+    protectedPaths: string[];
+  };
+
+  /** SQL injection / XSS / anomalous payload detection */
+  payloadInspection: {
+    enabled: boolean;
+    /** Block (true) or only log (false) detected payloads */
+    blockOnDetection: boolean;
+    /** Maximum payload size inspected (bytes) */
+    maxInspectBytes: number;
+    /** Detection categories to enable */
+    categories: {
+      sqlInjection: boolean;
+      xss: boolean;
+      pathTraversal: boolean;
+      commandInjection: boolean;
+    };
+  };
+
+  /** Unusual API pattern detection */
+  apiPatterns: {
+    enabled: boolean;
+    /** Requests per minute above which a client is considered anomalous */
+    anomalousRequestRate: number;
+    /** Number of distinct endpoints per minute considered enumeration */
+    endpointEnumerationThreshold: number;
+    /** Number of 4xx responses per minute considered probing */
+    errorRateThreshold: number;
+    /** Score added per anomaly (0-100 scale) */
+    anomalyScoreIncrement: number;
+  };
+
+  /** Geographic anomaly detection */
+  geo: {
+    enabled: boolean;
+    /** Block requests from sanctioned/denied country codes */
+    deniedCountries: string[];
+    /** Alert when a user authenticates from a new country */
+    alertOnNewCountry: boolean;
+    /** Maximum distinct countries per user per day before flagging */
+    maxCountriesPerUserPerDay: number;
+    /** Impossible-travel speed threshold (km/h) */
+    impossibleTravelKmPerHour: number;
+  };
+
+  /** Device fingerprint mismatch detection */
+  deviceFingerprint: {
+    enabled: boolean;
+    /** Flag when a session's fingerprint changes mid-session */
+    detectMidSessionChange: boolean;
+    /** Maximum tolerated fingerprint mismatches before blocking */
+    mismatchThreshold: number;
+    /** Score added per mismatch (0-100 scale) */
+    mismatchScoreIncrement: number;
+  };
+
+  /** IP blocking behaviour */
+  ipBlocking: {
+    enabled: boolean;
+    /** Default block duration (ms) */
+    defaultBlockDurationMs: number;
+    /** Score (0-100) at which an IP is automatically blocked */
+    autoBlockScoreThreshold: number;
+    /** Allowlist of IPs/CIDRs that are never blocked */
+    allowlist: string[];
+  };
+
+  /** WAF rule toggles */
+  waf: {
+    enabled: boolean;
+    /** Run WAF in detection-only mode (log, never block) */
+    detectionOnly: boolean;
+    rules: {
+      sqlInjection: boolean;
+      xss: boolean;
+      pathTraversal: boolean;
+      commandInjection: boolean;
+      requestSizeLimit: boolean;
+      methodAllowlist: boolean;
+      userAgentBlocklist: boolean;
+      headerInjection: boolean;
+    };
+    /** Maximum allowed request body size (bytes) */
+    maxRequestBodyBytes: number;
+    /** Allowed HTTP methods */
+    allowedMethods: string[];
+    /** Blocked user-agent substrings */
+    blockedUserAgents: string[];
+  };
+}
+
+/**
+ * Default IDS/IPS and WAF configuration
+ */
+export const defaultIntrusionDetectionConfig: IntrusionDetectionConfig = {
+  enabled: true,
+  detectionLatencyBudgetMs: 100,
+
+  bruteForce: {
+    failureThreshold: 5,
+    windowMs: 60_000,
+    lockoutDurationMs: 15 * 60_000,
+    lockoutEscalationFactor: 2,
+    maxLockoutDurationMs: 24 * 60 * 60_000,
+    monitoredPaths: ['/auth/login', '/auth/mfa/verify', '/auth/password-reset'],
+  },
+
+  ddos: {
+    burstThreshold: 200,
+    burstWindowMs: 10_000,
+    globalRpsThreshold: 5000,
+    maxConnectionsPerIp: 50,
+    blockDurationMs: 10 * 60_000,
+  },
+
+  captcha: {
+    enabled: true,
+    challengeScoreThreshold: 60,
+    requestsBeforeChallenge: 10,
+    challengeTtlMs: 5 * 60_000,
+    protectedPaths: ['/auth/login', '/auth/register', '/auth/password-reset'],
+  },
+
+  payloadInspection: {
+    enabled: true,
+    blockOnDetection: true,
+    maxInspectBytes: 16 * 1024,
+    categories: {
+      sqlInjection: true,
+      xss: true,
+      pathTraversal: true,
+      commandInjection: true,
+    },
+  },
+
+  apiPatterns: {
+    enabled: true,
+    anomalousRequestRate: 300,
+    endpointEnumerationThreshold: 40,
+    errorRateThreshold: 50,
+    anomalyScoreIncrement: 15,
+  },
+
+  geo: {
+    enabled: true,
+    deniedCountries: [],
+    alertOnNewCountry: true,
+    maxCountriesPerUserPerDay: 3,
+    impossibleTravelKmPerHour: 900,
+  },
+
+  deviceFingerprint: {
+    enabled: true,
+    detectMidSessionChange: true,
+    mismatchThreshold: 3,
+    mismatchScoreIncrement: 20,
+  },
+
+  ipBlocking: {
+    enabled: true,
+    defaultBlockDurationMs: 15 * 60_000,
+    autoBlockScoreThreshold: 80,
+    allowlist: [],
+  },
+
+  waf: {
+    enabled: true,
+    detectionOnly: false,
+    rules: {
+      sqlInjection: true,
+      xss: true,
+      pathTraversal: true,
+      commandInjection: true,
+      requestSizeLimit: true,
+      methodAllowlist: true,
+      userAgentBlocklist: true,
+      headerInjection: true,
+    },
+    maxRequestBodyBytes: 1024 * 1024,
+    allowedMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'],
+    blockedUserAgents: ['sqlmap', 'nikto', 'nmap', 'masscan', 'acunetix'],
+  },
+};
+
+/**
  * Default rate limit policies for common endpoint categories
  */
 export const defaultRateLimitPolicies: EndpointRateLimitPolicy[] = [
@@ -317,5 +553,77 @@ export const rateLimitPresets = {
       refillInterval: 60_000,
     },
     policies: [],
+  },
+};
+
+/**
+ * Per-environment IDS/IPS and WAF tuning
+ */
+export const intrusionDetectionPresets: Record<
+  'production' | 'staging' | 'development' | 'test',
+  IntrusionDetectionConfig
+> = {
+  production: defaultIntrusionDetectionConfig,
+
+  staging: {
+    ...defaultIntrusionDetectionConfig,
+    bruteForce: {
+      ...defaultIntrusionDetectionConfig.bruteForce,
+      failureThreshold: 10,
+      lockoutDurationMs: 5 * 60_000,
+    },
+    ddos: {
+      ...defaultIntrusionDetectionConfig.ddos,
+      burstThreshold: 400,
+      globalRpsThreshold: 2000,
+    },
+    captcha: {
+      ...defaultIntrusionDetectionConfig.captcha,
+      challengeScoreThreshold: 75,
+    },
+    waf: {
+      ...defaultIntrusionDetectionConfig.waf,
+      detectionOnly: true,
+    },
+  },
+
+  development: {
+    ...defaultIntrusionDetectionConfig,
+    enabled: false,
+    bruteForce: {
+      ...defaultIntrusionDetectionConfig.bruteForce,
+      failureThreshold: 50,
+      lockoutDurationMs: 60_000,
+    },
+    ddos: {
+      ...defaultIntrusionDetectionConfig.ddos,
+      burstThreshold: 5000,
+      globalRpsThreshold: 100_000,
+    },
+    captcha: {
+      ...defaultIntrusionDetectionConfig.captcha,
+      enabled: false,
+    },
+    ipBlocking: {
+      ...defaultIntrusionDetectionConfig.ipBlocking,
+      enabled: false,
+    },
+    waf: {
+      ...defaultIntrusionDetectionConfig.waf,
+      detectionOnly: true,
+    },
+  },
+
+  test: {
+    ...defaultIntrusionDetectionConfig,
+    enabled: false,
+    ipBlocking: {
+      ...defaultIntrusionDetectionConfig.ipBlocking,
+      enabled: false,
+    },
+    waf: {
+      ...defaultIntrusionDetectionConfig.waf,
+      detectionOnly: true,
+    },
   },
 };

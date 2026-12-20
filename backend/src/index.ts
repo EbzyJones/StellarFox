@@ -62,6 +62,7 @@ import { installQueryMonitor } from "./middleware/query-monitoring";
 import { getCircuitBreakerStatus } from "./utils/circuitBreaker";
 import { initConnectionPoolMonitor, getConnectionPoolMonitor } from "./services/connectionPoolMonitor.service";
 import connectionPoolRouter from "./routes/connection-pool.routes";
+import { initIdsIps, idsIpsMiddleware } from "./middleware/ids-ips.middleware";
 
 // Initialise Sentry before any other code (captures unhandled rejections/exceptions)
 initSentry(env.SENTRY_DSN, env.NODE_ENV);
@@ -86,6 +87,19 @@ const poolMonitor = initConnectionPoolMonitor(pool, {
 });
 poolMonitor.start();
 
+// Initialise the intrusion detection & prevention system (issues #544, #545).
+// Detection runs in-process with a sub-100ms budget; Redis backs shared
+// blocklists, rate-limit counters and lockout state across instances.
+initIdsIps({
+  redis,
+  enabled: process.env.IDS_IPS_ENABLED !== 'false',
+  detectionBudgetMs: parseFloat(process.env.IDS_DETECTION_BUDGET_MS ?? '100') || 100,
+  blockDurationMs: parseFloat(process.env.IDS_BLOCK_DURATION_MS ?? '900000') || 900_000,
+  captchaThreshold: parseInt(process.env.IDS_CAPTCHA_THRESHOLD ?? '70', 10) || 70,
+  blockThreshold: parseInt(process.env.IDS_BLOCK_THRESHOLD ?? '90', 10) || 90,
+  trustProxy: process.env.TRUST_PROXY === 'true',
+});
+
 const app = express();
 
 // CORS configuration - must be before other middleware
@@ -99,6 +113,11 @@ app.use(requestIdMiddleware);
 app.use(pinoHttp({ logger, genReqId: (req) => (req as any).requestId }));
 app.use(express.json());
 app.use(requestLogging);
+
+// IDS/IPS — mounted after request ID/logging and before any route handler so
+// every request is inspected (anomalous traffic, DDoS, brute force, SQLi, XSS,
+// unusual API patterns, geo/device anomalies) and blocked/captcha-gated early.
+app.use(idsIpsMiddleware);
 
 // Performance monitoring — mount early so timers capture full handler duration.
 // httpMetrics:       Prometheus histogram + counter per route/method/status.
