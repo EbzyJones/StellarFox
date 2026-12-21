@@ -785,6 +785,9 @@ export const securityVulnerabilities = pgTable(
     scanId_idx: index('security_vulnerabilities_scan_id_idx').on(table.scanId),
     severity_idx: index('security_vulnerabilities_severity_idx').on(table.severity),
     status_idx: index('security_vulnerabilities_status_idx').on(table.status),
+  }),
+);
+
 // Analytics tables
 export const analyticsUserSessions = pgTable(
   'user_sessions',
@@ -1104,6 +1107,129 @@ export const referral_payouts = pgTable(
   }),
 );
 
+// ── Blockchain Analytics Tables ───────────────────────────────────────────
+
+/** Blockchain transactions - all on-chain transactions */
+export const blockchainTransactions = pgTable(
+  'blockchain_transactions',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    tx_hash: text('tx_hash').notNull().unique(),
+    from_address: text('from_address').notNull(),
+    to_address: text('to_address').notNull(),
+    value: text('value').notNull(), // string to preserve precision
+    gas_used: integer('gas_used'),
+    gas_price: text('gas_price'),
+    nonce: integer('nonce'),
+    block_number: integer('block_number').notNull(),
+    block_timestamp: timestamp('block_timestamp', { withTimezone: true }).notNull(),
+    status: text('status').notNull(), // 'success', 'failed', 'pending'
+    contract_address: text('contract_address'),
+    method_id: text('method_id'),
+    transaction_type: text('transaction_type').notNull(),
+    error_message: text('error_message'),
+    indexed_at: timestamp('indexed_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tx_hash_idx: uniqueIndex('blockchain_transactions_tx_hash_idx').on(table.tx_hash),
+    from_address_idx: index('blockchain_transactions_from_address_idx').on(table.from_address),
+    to_address_idx: index('blockchain_transactions_to_address_idx').on(table.to_address),
+    block_timestamp_idx: index('blockchain_transactions_block_timestamp_idx').on(table.block_timestamp),
+    block_number_idx: index('blockchain_transactions_block_number_idx').on(table.block_number),
+    status_idx: index('blockchain_transactions_status_idx').on(table.status),
+  }),
+);
+
+/** Network metrics - snapshots of network state */
+export const blockchainNetworkMetrics = pgTable(
+  'blockchain_network_metrics',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    block_number: integer('block_number').notNull(),
+    timestamp: timestamp('timestamp', { withTimezone: true }).notNull().defaultNow(),
+    chain_id: integer('chain_id').notNull(),
+    active_addresses: integer('active_addresses'),
+    total_transactions: integer('total_transactions'),
+    transactions_per_second: numeric('transactions_per_second'),
+    average_gas_price: text('average_gas_price'),
+    median_gas_price: text('median_gas_price'),
+    network_capacity: integer('network_capacity'), // percentage
+    network_utilization: numeric('network_utilization'), // percentage
+    avg_block_time: numeric('avg_block_time'), // seconds
+  },
+  (table) => ({
+    timestamp_idx: index('blockchain_network_metrics_timestamp_idx').on(table.timestamp),
+    block_number_idx: index('blockchain_network_metrics_block_number_idx').on(table.block_number),
+  }),
+);
+
+/** Gas metrics - gas price analysis */
+export const blockchainGasMetrics = pgTable(
+  'blockchain_gas_metrics',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    timestamp: timestamp('timestamp', { withTimezone: true }).notNull().defaultNow(),
+    average_gas: text('average_gas'),
+    median_gas: text('median_gas'),
+    max_gas: text('max_gas'),
+    min_gas: text('min_gas'),
+    standard_deviation: text('standard_deviation'),
+    gas_limit: text('gas_limit'),
+    gas_used: text('gas_used'),
+    safe_low_gas_price: text('safe_low_gas_price'),
+    standard_gas_price: text('standard_gas_price'),
+    fast_gas_price: text('fast_gas_price'),
+    instant_gas_price: text('instant_gas_price'),
+  },
+  (table) => ({
+    timestamp_idx: index('blockchain_gas_metrics_timestamp_idx').on(table.timestamp),
+  }),
+);
+
+/** User metrics - address and user activity metrics */
+export const blockchainUserMetrics = pgTable(
+  'blockchain_user_metrics',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    timestamp: timestamp('timestamp', { withTimezone: true }).notNull().defaultNow(),
+    new_addresses: integer('new_addresses'),
+    active_addresses: integer('active_addresses'),
+    unique_addresses_last_day: integer('unique_addresses_last_day'),
+    unique_addresses_last_week: integer('unique_addresses_last_week'),
+    unique_addresses_last_month: integer('unique_addresses_last_month'),
+    whale_count: integer('whale_count'),
+    whale_total_balance: text('whale_total_balance'),
+    large_holder_count: integer('large_holder_count'),
+    contract_creators: integer('contract_creators'),
+    contract_interactions: integer('contract_interactions'),
+  },
+  (table) => ({
+    timestamp_idx: index('blockchain_user_metrics_timestamp_idx').on(table.timestamp),
+  }),
+);
+
+/** Market metrics - trading volume and market activity */
+export const blockchainMarketMetrics = pgTable(
+  'blockchain_market_metrics',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    timestamp: timestamp('timestamp', { withTimezone: true }).notNull().defaultNow(),
+    total_volume_24h: text('total_volume_24h'),
+    total_volume_all_time: text('total_volume_all_time'),
+    average_transaction_value: text('average_transaction_value'),
+    largest_transaction: text('largest_transaction'),
+    transaction_count_24h: integer('transaction_count_24h'),
+    transaction_count_7d: integer('transaction_count_7d'),
+    transaction_count_30d: integer('transaction_count_30d'),
+    failure_rate_24h: numeric('failure_rate_24h'), // percentage
+    top_dapp: text('top_dapp'),
+    top_dapp_volume: text('top_dapp_volume'),
+  },
+  (table) => ({
+    timestamp_idx: index('blockchain_market_metrics_timestamp_idx').on(table.timestamp),
+  }),
+);
+
 export type UserStreak = typeof user_streaks.$inferSelect;
 export type NewUserStreak = typeof user_streaks.$inferInsert;
 export type Achievement = typeof achievements.$inferSelect;
@@ -1116,3 +1242,8 @@ export type ReferralPayout = typeof referral_payouts.$inferSelect;
 export type NewReferralPayout = typeof referral_payouts.$inferInsert;
 export type UserNotification = typeof user_notifications.$inferSelect;
 export type NewUserNotification = typeof user_notifications.$inferInsert;
+export type BlockchainTransaction = typeof blockchainTransactions.$inferSelect;
+export type BlockchainNetworkMetrics = typeof blockchainNetworkMetrics.$inferSelect;
+export type BlockchainGasMetrics = typeof blockchainGasMetrics.$inferSelect;
+export type BlockchainUserMetrics = typeof blockchainUserMetrics.$inferSelect;
+export type BlockchainMarketMetrics = typeof blockchainMarketMetrics.$inferSelect;
