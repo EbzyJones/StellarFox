@@ -785,6 +785,9 @@ export const securityVulnerabilities = pgTable(
     scanId_idx: index('security_vulnerabilities_scan_id_idx').on(table.scanId),
     severity_idx: index('security_vulnerabilities_severity_idx').on(table.severity),
     status_idx: index('security_vulnerabilities_status_idx').on(table.status),
+  }),
+);
+
 // Analytics tables
 export const analyticsUserSessions = pgTable(
   'user_sessions',
