@@ -27,7 +27,11 @@
     "test:unit": "jest --testPathIgnorePatterns='tests/(integration|e2e)/|\\.(integration|e2e)\\.test\\.ts$'",
     "test:integration": "jest --runInBand --testPathPatterns='tests/integration|\\.integration\\.test\\.ts$'",
     "test:e2e": "jest --runInBand --testPathPatterns=tests/e2e",
-    "test:coverage": "jest --coverage --testPathIgnorePatterns='tests/(integration|e2e)/|\\.(integration|e2e)\\.test\\.ts$'"
+    "test:coverage": "jest --coverage --testPathIgnorePatterns='tests/(integration|e2e)/|\\.(integration|e2e)\\.test\\.ts$'",
+    "generate": "ts-node scripts/generators/cli.ts",
+    "generate:api": "ts-node -e \"require('./scripts/generators/generator-api').default.generateApiEndpoint({}, process.cwd())\"",
+    "generate:db": "ts-node -e \"require('./scripts/generators/generator-api').default.generateDatabaseSchema({}, process.cwd())\"",
+    "generate:component": "ts-node -e \"require('./scripts/generators/generator-api').default.generateReactComponent({}, process.cwd())\""
   },
   "dependencies": {
     "@sentry/node": "10.68.0",
