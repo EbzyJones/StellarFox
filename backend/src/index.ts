@@ -48,6 +48,10 @@ import claimsRouter from "./routes/bet.routes";
 import { startAutoResolutionCron, startAutoLockCron } from "./cron/autoResolution.cron";
 import { startProbabilitySnapshotCron } from "./cron/probabilitySnapshot.cron";
 import { startCleanupCron } from "./cron/cleanup.cron";
+import { initJobQueues, shutdownJobQueues } from "./queue";
+import queueRouter from "./routes/queue.routes";
+import { startWebhookRetryCron } from "./cron/webhookRetry.cron";
+import webhooksRouter from "./routes/webhooksGroup9.routes";
 import { initActivityFeed, getActivityFeed, tryGetActivityFeed } from "./websocket/realtime";
 import { engagementService } from "./services/engagement.service";
 import { register } from "./services/metrics.service";
@@ -56,6 +60,27 @@ import { exportMetrics, register, httpRequestDuration, httpRequestsTotal } from 
 import { setDbAdapter, defaultDbAdapter } from "./services/MarketService";
 import { installQueryMonitor } from "./middleware/query-monitoring";
 import { getCircuitBreakerStatus } from "./utils/circuitBreaker";
+import { initConnectionPoolMonitor, getConnectionPoolMonitor } from "./services/connectionPoolMonitor.service";
+import connectionPoolRouter from "./routes/connection-pool.routes";
+import observabilityRouter from "./routes/observability.routes";
+import { initTraceSampling } from "./services/traceSampling.service";
+import { startLogAnalysisCron } from "./cron/logAnalysis.cron";
+import { startAnomalyDetectionCron } from "./cron/anomalyDetection.cron";
+import complianceRouter from "./routes/compliance.routes";
+import paymentsRouter from "./routes/payments.routes";
+import securityRouter from "./routes/security.routes";
+import secretsRouter from "./routes/secrets.routes";
+import { startComplianceCron } from "./cron/compliance.cron";
+import { startSecretRotationCron } from "./cron/secretRotation.cron";
+import deploymentRouter from "./routes/deployment.routes";
+import { getDeploymentEnvironment, getDeploymentVersion } from "./config/deployment";
+import { getCanaryMetricSnapshot } from "./services/canaryMetrics.service";
+import analyticsRouter from "./routes/analytics.routes";
+import alertingRouter from "./routes/alerting.routes";
+import { startSyntheticMonitoringCron } from "./cron/syntheticMonitoring.cron";
+import { startSloEvaluationCron } from "./cron/sloEvaluation.cron";
+import { startMonthlySloReportCron } from "./cron/monthlySloReport.cron";
+import { startCostIngestionCron } from "./cron/costIngestion.cron";
 
 // Initialise Sentry before any other code (captures unhandled rejections/exceptions)
 initSentry(env.SENTRY_DSN, env.NODE_ENV);
@@ -65,6 +90,23 @@ setDbAdapter(defaultDbAdapter);
 
 // Install query monitoring on the pg pool — tracks slow queries and exports Prometheus metrics
 installQueryMonitor(pool);
+
+// Initialise connection pool monitor — live metrics, alerting, self-healing
+const poolMonitor = initConnectionPoolMonitor(pool, {
+  maxSize: parseFloat(process.env.DB_POOL_MAX ?? '10') || 10,
+  sampleIntervalMs: parseFloat(process.env.POOL_MONITOR_INTERVAL_MS ?? '10000') || 10_000,
+  disableAlerts: process.env.NODE_ENV === 'test',
+  thresholds: {
+    utilizationWarnPct: parseFloat(process.env.POOL_WARN_PCT ?? '80') || 80,
+    utilizationCriticalPct: parseFloat(process.env.POOL_CRITICAL_PCT ?? '95') || 95,
+    waitingWarnCount: parseInt(process.env.POOL_WAIT_WARN ?? '5', 10) || 5,
+    waitingCriticalCount: parseInt(process.env.POOL_WAIT_CRITICAL ?? '15', 10) || 15,
+  },
+});
+poolMonitor.start();
+
+// Initialise adaptive trace sampling (head-based + tail-based) before traffic arrives
+initTraceSampling();
 
 const app = express();
 
@@ -111,6 +153,16 @@ app.get("/metrics", async (_req, res) => {
   res.end(await register.metrics());
 });
 
+// Canary metric snapshot — consumed by the canary controller to evaluate
+// error thresholds / error budget before promoting traffic to the next stage.
+app.get("/metrics/canary", (_req, res) => {
+  res.json({
+    environment: getDeploymentEnvironment(),
+    version: getDeploymentVersion(),
+    snapshot: getCanaryMetricSnapshot(),
+  });
+});
+
 // Routes
 app.get("/health", async (_req, res) => {
   try {
@@ -130,10 +182,16 @@ app.get("/health", async (_req, res) => {
       db: "connected",
       redis: "connected",
       version,
+      environment: getDeploymentEnvironment(),
+      deploymentVersion: getDeploymentVersion(),
       dbPool: {
         totalCount: pool.totalCount,
         idleCount: pool.idleCount,
         waitingCount: pool.waitingCount,
+        monitorHealth: (() => {
+          try { return getConnectionPoolMonitor().healthSummary().status; }
+          catch { return 'unavailable'; }
+        })(),
       },
       circuitBreakers: getCircuitBreakerStatus(),
       ...(wsMetrics !== null && { websocket: wsMetrics }),
@@ -159,6 +217,7 @@ app.use(
 app.use("/auth", authRouter);
 app.use("/api/markets", marketRouter);
 app.use("/api/v2/markets", marketGroup3Router);
+app.use("/api/v2/webhooks", webhooksRouter);
 app.use("/api/governance", governanceRouter);
 app.use("/api/engagement", engagementRouter);
 app.use("/api/feedback", feedbackRouter);
@@ -181,6 +240,16 @@ app.use("/api/users", notificationPrefsRouter);
 app.use("/api/disputes", disputesRouter);
 app.use("/api/v1/user-activity", userActivityRouter);
 app.use("/api/admin", adminRouter);
+app.use("/api/admin/queues", queueRouter);
+app.use("/api/compliance", complianceRouter);
+app.use("/api/payments", paymentsRouter);
+app.use("/api/security", securityRouter);
+app.use("/api/admin/secrets", secretsRouter);
+// Observability: RUM ingestion, synthetic monitoring, SLO and cost endpoints.
+// RUM ingestion is intentionally unauthenticated (browser beacons) but is
+// covered by the /api rate limiter mounted above.
+app.use("/api/analytics", analyticsRouter);
+app.use("/api/alerts", alertingRouter);
 
 // Versioned API routes. The unversioned routes above remain available for
 // existing clients and retain their current response contracts.
@@ -198,10 +267,18 @@ apiV1Router.get("/stats", getPlatformStats);
 apiV1Router.get("/portfolio/:address", getPortfolio);
 apiV1Router.use("/users", usersRouter);
 apiV1Router.use("/admin", adminRouter);
+apiV1Router.use("/compliance", complianceRouter);
+apiV1Router.use("/payments", paymentsRouter);
+apiV1Router.use("/security", securityRouter);
+apiV1Router.use("/analytics", analyticsRouter);
+apiV1Router.use("/alerts", alertingRouter);
 app.use("/api/v1", apiV1Router);
 
 app.use("/api/batch", batchRouter);
 app.use("/api/v1/health", systemHealthRouter);
+app.use("/api/pool", connectionPoolRouter);
+app.use("/api/observability", observabilityRouter);
+app.use("/api/deployment", deploymentRouter);
 app.post("/trading/bet", (_req, res) => res.json({ ok: true }));
 app.post("/wallet/withdraw", (_req, res) => res.json({ ok: true }));
 
@@ -249,6 +326,38 @@ const server = app.listen(PORT, () => {
   startAutoLockCron();
   startProbabilitySnapshotCron();
   startCleanupCron();
+  // Start the BullMQ workers + metrics + (opt-in) scheduler. Non-blocking and
+  // never throws — a Redis blip must not prevent the API from serving traffic.
+  void initJobQueues();
+  startWebhookRetryCron();
+  startLogAnalysisCron();
+  startAnomalyDetectionCron();
+  startComplianceCron();
+  startSecretRotationCron();
+
+  // Observability subsystems (synthetic monitoring, SLO evaluation, monthly
+  // SLO reporting, cost ingestion). Each is gated behind its own env flag.
+  const startedObservability: string[] = [];
+  if (process.env.ENABLE_SYNTHETIC_MONITORING !== 'false') {
+    startSyntheticMonitoringCron();
+    startedObservability.push('synthetic-monitoring');
+  }
+  if (process.env.ENABLE_SLO_EVALUATION !== 'false') {
+    startSloEvaluationCron();
+    startedObservability.push('slo-evaluation');
+  }
+  if (process.env.ENABLE_MONTHLY_SLO_REPORT !== 'false') {
+    startMonthlySloReportCron();
+    startedObservability.push('monthly-slo-report');
+  }
+  if (process.env.ENABLE_COST_INGESTION !== 'false') {
+    startCostIngestionCron();
+    startedObservability.push('cost-ingestion');
+  }
+  logger.info(
+    { subsystems: startedObservability },
+    "Observability subsystems started",
+  );
 });
 
 // Startup health check — catch misconfigured env vars or failed connections early
@@ -268,7 +377,14 @@ const server = app.listen(PORT, () => {
     logger.error({ err }, "Startup health check FAILED — redis unreachable");
     results.push("redis: FAILED");
   }
-  logger.info(`Startup health check — ${results.join(", ")}`);
+  logger.info(
+    {
+      environment: getDeploymentEnvironment(),
+      deploymentVersion: getDeploymentVersion(),
+      version,
+    },
+    `Startup health check — ${results.join(", ")}`,
+  );
 })();
 
 initActivityFeed(server);
@@ -284,5 +400,53 @@ engagementService.setRankUpdateListener((updates) => {
     logger.warn({ err }, "Failed to emit leaderboard rank update");
   }
 });
+
+// ---------------------------------------------------------------------------
+// Graceful shutdown — SIGTERM (k8s rolling deploys) / SIGINT (Ctrl-C).
+// Order: stop accepting new connections, drain the HTTP server, drain the job
+// queue (workers wait for in-flight jobs), then release DB + Redis. Each step
+// has a timeout so a stuck dependency cannot hang the process indefinitely.
+// ---------------------------------------------------------------------------
+
+let shuttingDown = false;
+async function gracefulShutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info({ signal }, "Graceful shutdown initiated");
+
+  const hardExitMs = Number(process.env.SHUTDOWN_TIMEOUT_MS ?? 30_000);
+  const hardExitTimer = setTimeout(() => {
+    logger.error({ hardExitMs }, "Graceful shutdown timed out; forcing exit");
+    process.exit(1);
+  }, hardExitMs);
+  hardExitTimer.unref();
+
+  server.close((err) => {
+    if (err) logger.warn({ err: (err as Error).message }, "Error closing HTTP server");
+  });
+
+  try {
+    await shutdownJobQueues();
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, "Error shutting down job queues");
+  }
+  try {
+    await pool.end();
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, "Error closing DB pool");
+  }
+  try {
+    await redis.quit();
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, "Error closing Redis");
+  }
+
+  logger.info({ signal }, "Graceful shutdown complete");
+  clearTimeout(hardExitTimer);
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => void gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => void gracefulShutdown("SIGINT"));
 
 export default app;
