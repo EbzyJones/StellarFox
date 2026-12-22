@@ -9,7 +9,10 @@ import { version } from '../package.json';
 
 import { createCorsMiddleware } from "./config/cors";
 import { setupSwagger } from "./config/swagger";
+import { setupReDoc } from "./config/redoc";
 import { errorMiddleware } from "./middleware/error.middleware";
+import { documentationMetadataMiddleware, documentationHeaderMiddleware } from "./middleware/documentationMetadata.middleware";
+import { initDocumentationSync, getDocumentationSyncService, shutdownDocumentationSync } from "./services/documentationSync.service";
 import { initSentry, applySentryRequestHandler } from "./middleware/sentry.middleware";
 import { rateLimit } from "./middleware/rate-limit.middleware";
 import { requestLogging } from "./middleware/request-logging.middleware";
@@ -75,6 +78,8 @@ import { startSecretRotationCron } from "./cron/secretRotation.cron";
 import deploymentRouter from "./routes/deployment.routes";
 import { getDeploymentEnvironment, getDeploymentVersion } from "./config/deployment";
 import { getCanaryMetricSnapshot } from "./services/canaryMetrics.service";
+import documentationRouter from "./routes/documentation.routes";
+import path from "path";
 import analyticsRouter from "./routes/analytics.routes";
 import alertingRouter from "./routes/alerting.routes";
 import { startSyntheticMonitoringCron } from "./cron/syntheticMonitoring.cron";
@@ -130,9 +135,16 @@ app.use(httpMetrics);
 app.use(slowRequestLogger);
 app.use(requestTimeout(30_000));
 
+// Documentation metadata injection (optional)
+if (env.NODE_ENV === 'development') {
+  app.use(documentationMetadataMiddleware);
+  app.use(documentationHeaderMiddleware);
+}
+
 // Setup Swagger/OpenAPI documentation
 if (env.NODE_ENV === 'development' || env.ENABLE_SWAGGER) {
   setupSwagger(app);
+  setupReDoc(app);
 }
 
 // Prometheus metrics endpoint (internal only — no auth required)
@@ -245,6 +257,7 @@ app.use("/api/compliance", complianceRouter);
 app.use("/api/payments", paymentsRouter);
 app.use("/api/security", securityRouter);
 app.use("/api/admin/secrets", secretsRouter);
+app.use("/api/docs", documentationRouter);
 // Observability: RUM ingestion, synthetic monitoring, SLO and cost endpoints.
 // RUM ingestion is intentionally unauthenticated (browser beacons) but is
 // covered by the /api rate limiter mounted above.
@@ -321,7 +334,24 @@ const server = app.listen(PORT, () => {
   logger.info(`Server running on port ${PORT}`);
   if (env.NODE_ENV === 'development' || env.ENABLE_SWAGGER) {
     logger.info(`Swagger UI available at http://localhost:${PORT}/api/docs`);
+    logger.info(`ReDoc available at http://localhost:${PORT}/api/redoc`);
+    logger.info(`Documentation API available at http://localhost:${PORT}/api/docs/coverage`);
   }
+  
+  // Initialize documentation sync service
+  if (env.NODE_ENV === 'development') {
+    const srcDir = path.join(__dirname, '.');
+    const docSyncConfig = {
+      srcDir,
+      openApiPath: path.join(__dirname, '../openapi.yaml'),
+      checkInterval: 60 * 1000, // Check every minute
+      minCoveragePercentage: 95,
+      enableAutoSync: true,
+    };
+    initDocumentationSync(docSyncConfig);
+    logger.info('Documentation sync service initialized');
+  }
+  
   startAutoResolutionCron();
   startAutoLockCron();
   startProbabilitySnapshotCron();
@@ -429,6 +459,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
     await shutdownJobQueues();
   } catch (err) {
     logger.warn({ err: (err as Error).message }, "Error shutting down job queues");
+  }
+  try {
+    shutdownDocumentationSync();
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, "Error shutting down documentation sync");
   }
   try {
     await pool.end();
