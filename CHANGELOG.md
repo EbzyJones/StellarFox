@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- VS Code settings: ESLint fix-all on save now runs only on explicit save (`"explicit"`) instead of on auto save
+
 ### Added
 - Monitoring & alerting stack — Prometheus scrape config, 10 alerting rules, 5 recording rules, Alertmanager routing with inhibition, and two provisioned Grafana dashboards under `monitoring/` (#134)
 - `docker-compose.monitoring.yml` overlay that runs Prometheus, Alertmanager and Grafana alongside the app stack (#134)
