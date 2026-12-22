@@ -14,7 +14,14 @@
     "lint:fix": "next lint --fix",
     "format": "prettier --write 'src/**/*.{ts,tsx,json}'",
     "format:check": "prettier --check 'src/**/*.{ts,tsx,json}' '.prettierrc'",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:a11y": "playwright test --grep 'a11y' --reporter=list",
+    "test:a11y:core": "playwright test e2e/a11y-core.spec.ts",
+    "test:a11y:keyboard": "playwright test e2e/a11y-keyboard-navigation.spec.ts",
+    "test:a11y:screen-reader": "playwright test e2e/a11y-screen-reader.spec.ts",
+    "test:a11y:focus": "playwright test e2e/a11y-focus-management.spec.ts",
+    "test:a11y:audit": "playwright test e2e/a11y-full-audit.spec.ts",
+    "test:a11y:report": "playwright test e2e/a11y-*.spec.ts --reporter=html && open test-results/index.html || start test-results/index.html"
   },
   "dependencies": {
     "@hookform/resolvers": "^3.10.0",
