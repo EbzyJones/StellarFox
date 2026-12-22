@@ -785,6 +785,9 @@ export const securityVulnerabilities = pgTable(
     scanId_idx: index('security_vulnerabilities_scan_id_idx').on(table.scanId),
     severity_idx: index('security_vulnerabilities_severity_idx').on(table.severity),
     status_idx: index('security_vulnerabilities_status_idx').on(table.status),
+  }),
+);
+
 // Analytics tables
 export const analyticsUserSessions = pgTable(
   'user_sessions',
@@ -1115,6 +1118,7 @@ export type NewReferral = typeof referrals.$inferInsert;
 export type ReferralPayout = typeof referral_payouts.$inferSelect;
 export type NewReferralPayout = typeof referral_payouts.$inferInsert;
 export type UserNotification = typeof user_notifications.$inferSelect;
+export type NewUserNotification = typeof user_notifications.$inferInsert;
 export type NewUserNotification = typeof user_notifications.$inferInsert;
 
 // ---------------------------------------------------------------------------

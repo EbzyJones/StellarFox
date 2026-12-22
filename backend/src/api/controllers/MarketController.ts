@@ -157,9 +157,6 @@ export async function listMarkets(req: Request, res: Response, next: NextFunctio
     const { status, category, weight_class, search, fighter, dateFrom, dateTo, sort, page, limit } = parsed;
     const { markets, total } = await MarketService.getMarkets(
       { status, category, weight_class, search, fighter, dateFrom, dateTo, sort },
-    const { status, category, weight_class, fighter, dateFrom, dateTo, sort, page, limit } = parsed;
-    const { markets, total } = await MarketService.getMarkets(
-      { status, category, weight_class, fighter, dateFrom, dateTo, sort },
       { page, limit },
     );
     res.status(200).json({
@@ -290,6 +287,11 @@ export async function getMarketProbabilityHistory(
     const filters = probabilityHistoryQuerySchema.parse(req.query);
     const snapshots = await MarketService.getProbabilityHistory(marketId, filters);
     res.status(200).json({ market_id: marketId, snapshots });
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function getMarketAnalytics(_req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const analytics = await MarketService.getMarketAnalytics();
