@@ -1,0 +1,50 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stryker-mutator/stryker-js/master/packages/core/schema/stryker-schema.json",
+  "packageManager": "npm",
+  "reporters": [
+    "html",
+    "json",
+    "text",
+    "progress",
+    "dashboard"
+  ],
+  "htmlReporter": {
+    "baseDir": "reports/mutation-testing"
+  },
+  "files": [
+    "src/**/*.ts",
+    "!src/**/*.d.ts",
+    "!src/**/index.ts",
+    "tests/**/*.test.ts"
+  ],
+  "mutate": [
+    "src/**/*.ts",
+    "!src/**/*.d.ts",
+    "!src/**/index.ts"
+  ],
+  "testRunner": "jest",
+  "jest": {
+    "configFile": "jest.config.json"
+  },
+  "checkers": [
+    "typescript"
+  ],
+  "logLevel": "info",
+  "timeoutMS": 5000,
+  "timeoutFactor": 1.2,
+  "maxConcurrentTestRunners": 2,
+  "dryRunTimeoutSeconds": 60,
+  "dashboard": {
+    "project": "github.com/StellarFox/bankerchanger-backend",
+    "version": "main",
+    "module": "backend"
+  },
+  "thresholds": {
+    "high": 85,
+    "medium": 75,
+    "low": 60
+  },
+  "plugins": [
+    "@stryker-mutator/typescript-checker"
+  ]
+}

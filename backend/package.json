@@ -31,6 +31,8 @@
     "test:integration": "jest --runInBand --testPathPatterns='tests/integration|\\.integration\\.test\\.ts$'",
     "test:e2e": "jest --runInBand --testPathPatterns=tests/e2e",
     "test:coverage": "jest --coverage --testPathIgnorePatterns='tests/(integration|e2e)/|\\.(integration|e2e)\\.test\\.ts$'",
+    "test:mutation": "stryker run",
+    "test:mutation:report": "stryker run && open reports/mutation-testing/index.html"
     "test:flaky:detect": "ts-node scripts/flaky-test-detector.ts --reruns 10",
     "test:flaky:detect:quick": "ts-node scripts/flaky-test-detector.ts --reruns 5",
     "test:flaky:detect:thorough": "ts-node scripts/flaky-test-detector.ts --reruns 20",
@@ -85,6 +87,8 @@
   "devDependencies": {
     "@apidevtools/swagger-parser": "^12.1.0",
     "@stellar/stellar-sdk": "^15.0.1",
+    "@stryker-mutator/core": "^10.2.0",
+    "@stryker-mutator/typescript-checker": "^10.2.0",
     "@types/cors": "^2.8.19",
     "chalk": "^4.1.2",
     "@types/express": "^5.0.6",
