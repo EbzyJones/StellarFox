@@ -9,6 +9,8 @@ import { logger } from '../utils/logger';
 import { getAlertService } from '../services/alert.service';
 import { getOnCallService } from '../services/oncall.service';
 import { getPagerDutyService } from '../services/pagerduty.service';
+import { getAnomalyDetectionService } from '../services/anomaly-detection.service';
+import { getAlertSuppressionService } from '../services/alert-suppression.service';
 import {
   AlertTriggerRequest,
   AlertSeverity,
@@ -17,6 +19,12 @@ import {
 } from '../types/alerting.types';
 
 const router = Router();
+
+// Sources emitted by the observability services (synthetic monitoring, SLO
+// tracking and cost monitoring). Alerts from these sources are surfaced via
+// the observability convenience endpoints below.
+const OBSERVABILITY_SOURCES = ['synthetic', 'slo', 'cost'] as const;
+type ObservabilitySource = (typeof OBSERVABILITY_SOURCES)[number];
 
 // Validation schemas
 const alertTriggerSchema = z.object({
@@ -33,6 +41,24 @@ const alertTriggerSchema = z.object({
   tags: z.record(z.string()).optional(),
   channels: z.array(z.enum(Object.values(AlertChannel))).optional(),
   metadata: z.record(z.any()).optional(),
+});
+
+const observabilityTestSchema = z.object({
+  source: z.enum(OBSERVABILITY_SOURCES).optional(),
+  triggeredBy: z.string().min(1).max(255).optional(),
+});
+
+const observabilityQuerySchema = z.object({
+  source: z.enum(OBSERVABILITY_SOURCES).optional(),
+  severity: z
+    .enum([
+      AlertSeverity.CRITICAL,
+      AlertSeverity.HIGH,
+      AlertSeverity.MEDIUM,
+      AlertSeverity.LOW,
+      AlertSeverity.INFO,
+    ])
+    .optional(),
 });
 
 const createScheduleSchema = z.object({
@@ -53,6 +79,52 @@ const addLayerSchema = z.object({
     }),
   ),
 });
+
+const anomalyScoreSchema = z.object({
+  metric: z.string().min(1).max(255),
+  value: z.number(),
+  timestamp: z.string().datetime().optional(),
+  labels: z.record(z.string()).optional(),
+});
+
+const suppressionRuleSchema = z.object({
+  name: z.string().min(1).max(255),
+  description: z.string().max(1000).optional(),
+  metricSignatures: z.array(z.string().min(1)).optional(),
+  pattern: z.string().max(500).optional(),
+  startsAt: z.string().datetime().optional(),
+  endsAt: z.string().datetime().optional(),
+  maintenance: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+});
+
+const backtestSchema = z.object({
+  metric: z.string().min(1).max(255).optional(),
+  from: z.string().datetime().optional(),
+  to: z.string().datetime().optional(),
+  samples: z
+    .array(
+      z.object({
+        metric: z.string().min(1),
+        value: z.number(),
+        timestamp: z.string().datetime(),
+        anomalous: z.boolean(),
+      }),
+    )
+    .optional(),
+});
+
+// Admin protection middleware for anomaly/suppression management endpoints
+function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  const role = (req as any).user?.role ?? req.header('x-user-role');
+  if (role !== 'admin') {
+    return res.status(403).json({
+      success: false,
+      error: 'Admin privileges required',
+    });
+  }
+  next();
+}
 
 // Error handler middleware
 function asyncHandler(fn: Function) {
@@ -93,6 +165,167 @@ router.post(
         throw error;
       }
     }
+  }),
+);
+
+/**
+ * List observability-driven alerts (synthetic / slo / cost)
+ * GET /api/alerts/observability
+ */
+router.get(
+  '/observability',
+  asyncHandler(async (req: Request, res: Response) => {
+    try {
+      const query = observabilityQuerySchema.parse(req.query);
+      const sources: readonly string[] = query.source
+        ? [query.source]
+        : OBSERVABILITY_SOURCES;
+
+      const alertService = getAlertService();
+      const activeAlerts = await alertService.getActiveAlerts();
+
+      const alerts = activeAlerts.filter((alert) => {
+        const source = (alert as { source?: string }).source;
+        if (!source || !sources.includes(source)) {
+          return false;
+        }
+        if (query.severity && alert.severity !== query.severity) {
+          return false;
+        }
+        return true;
+      });
+
+      res.json({
+        success: true,
+        alerts,
+        count: alerts.length,
+        sources,
+      });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        res.status(400).json({
+          success: false,
+          error: 'Validation failed',
+          details: error.errors,
+        });
+      } else {
+        throw error;
+      }
+    }
+  }),
+);
+
+/**
+ * Trigger a test observability alert through the alert service
+ * POST /api/alerts/observability/test
+ */
+router.post(
+  '/observability/test',
+  asyncHandler(async (req: Request, res: Response) => {
+    try {
+      const validatedData = observabilityTestSchema.parse(req.body || {});
+      const sources: readonly ObservabilitySource[] = validatedData.source
+        ? [validatedData.source]
+        : OBSERVABILITY_SOURCES;
+
+      const alertService = getAlertService();
+      const triggeredBy = validatedData.triggeredBy || 'observability-test';
+
+      const results: Array<{ source: ObservabilitySource; alertId?: string; error?: string }> = [];
+
+      for (const source of sources) {
+        try {
+          const alert = await alertService.triggerAlert({
+            title: `[TEST] Observability alert (${source})`,
+            description: `Synthetic test alert generated for observability source "${source}" by ${triggeredBy}`,
+            severity: AlertSeverity.INFO,
+            source,
+            tags: {
+              observability: 'true',
+              test: 'true',
+              source,
+            },
+            metadata: {
+              test: true,
+              source,
+              triggeredBy,
+              triggeredAt: new Date().toISOString(),
+            },
+          } as AlertTriggerRequest);
+
+          results.push({ source, alertId: (alert as { id?: string }).id });
+        } catch (error) {
+          logger.error('Failed to trigger observability test alert', { source, error });
+          results.push({
+            source,
+            error: error instanceof Error ? error.message : 'Unknown error',
+          });
+        }
+      }
+
+      const failed = results.filter((r) => r.error);
+
+      res.status(failed.length === results.length ? 500 : 201).json({
+        success: failed.length === 0,
+        results,
+        triggered: results.length - failed.length,
+        failed: failed.length,
+      });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        res.status(400).json({
+          success: false,
+          error: 'Validation failed',
+          details: error.errors,
+        });
+      } else {
+        throw error;
+      }
+    }
+  }),
+);
+
+/**
+ * List active SLO violation alerts
+ * GET /api/alerts/slo-violations
+ */
+router.get(
+  '/slo-violations',
+  asyncHandler(async (req: Request, res: Response) => {
+    const alertService = getAlertService();
+    const activeAlerts = await alertService.getActiveAlerts();
+
+    const alerts = activeAlerts.filter(
+      (alert) => (alert as { source?: string }).source === 'slo',
+    );
+
+    res.json({
+      success: true,
+      alerts,
+      count: alerts.length,
+    });
+  }),
+);
+
+/**
+ * List active cost anomaly alerts
+ * GET /api/alerts/cost-anomalies
+ */
+router.get(
+  '/cost-anomalies',
+  asyncHandler(async (req: Request, res: Response) => {
+    const alertService = getAlertService();
+    const activeAlerts = await alertService.getActiveAlerts();
+
+    const alerts = activeAlerts.filter(
+      (alert) => (alert as { source?: string }).source === 'cost',
+    );
+
+    res.json({
+      success: true,
+      alerts,
+      count: alerts.length,
+    });
   }),
 );
 
@@ -513,6 +746,224 @@ router.get(
         error: 'Failed to get incident',
       });
     }
+  }),
+);
+
+// ============================================================================
+// ANOMALY DETECTION ENDPOINTS (admin)
+// ============================================================================
+
+/**
+ * List detected anomalies
+ * GET /api/anomalies
+ */
+router.get(
+  '/anomalies',
+  requireAdmin,
+  asyncHandler(async (req: Request, res: Response) => {
+    const { metric, since, limit = '50' } = req.query;
+
+    const anomalyService = getAnomalyDetectionService();
+    const anomalies = await anomalyService.listAnomalies({
+      metric: metric as string | undefined,
+      since: since ? new Date(since as string) : undefined,
+      limit: parseInt(limit as string, 10),
+    });
+
+    res.json({
+      success: true,
+      anomalies,
+      count: anomalies.length,
+    });
+  }),
+);
+
+/**
+ * Score a metric sample for anomaly
+ * POST /api/anomalies/score
+ */
+router.post(
+  '/anomalies/score',
+  requireAdmin,
+  asyncHandler(async (req: Request, res: Response) => {
+    try {
+      const validatedData = anomalyScoreSchema.parse(req.body);
+
+      const anomalyService = getAnomalyDetectionService();
+      const result = await anomalyService.scoreSample({
+        metric: validatedData.metric,
+        value: validatedData.value,
+        timestamp: validatedData.timestamp ? new Date(validatedData.timestamp) : new Date(),
+        labels: validatedData.labels,
+      });
+
+      res.json({
+        success: true,
+        result,
+      });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        res.status(400).json({
+          success: false,
+          error: 'Validation failed',
+          details: error.errors,
+        });
+      } else {
+        throw error;
+      }
+    }
+  }),
+);
+
+/**
+ * Get current baselines per metric
+ * GET /api/anomalies/baselines
+ */
+router.get(
+  '/anomalies/baselines',
+  requireAdmin,
+  asyncHandler(async (req: Request, res: Response) => {
+    const { metric } = req.query;
+
+    const anomalyService = getAnomalyDetectionService();
+    const baselines = await anomalyService.getBaselines(metric as string | undefined);
+
+    res.json({
+      success: true,
+      baselines,
+      count: baselines.length,
+    });
+  }),
+);
+
+/**
+ * Backtest detection accuracy against labeled history
+ * POST /api/anomalies/backtest
+ */
+router.post(
+  '/anomalies/backtest',
+  requireAdmin,
+  asyncHandler(async (req: Request, res: Response) => {
+    try {
+      const validatedData = backtestSchema.parse(req.body ?? {});
+
+      const anomalyService = getAnomalyDetectionService();
+      const report = await anomalyService.backtest({
+        metric: validatedData.metric,
+        from: validatedData.from ? new Date(validatedData.from) : undefined,
+        to: validatedData.to ? new Date(validatedData.to) : undefined,
+        samples: validatedData.samples?.map((s) => ({
+          metric: s.metric,
+          value: s.value,
+          timestamp: new Date(s.timestamp),
+          anomalous: s.anomalous,
+        })),
+      });
+
+      res.json({
+        success: true,
+        report,
+      });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        res.status(400).json({
+          success: false,
+          error: 'Validation failed',
+          details: error.errors,
+        });
+      } else {
+        throw error;
+      }
+    }
+  }),
+);
+
+// ============================================================================
+// ALERT SUPPRESSION ENDPOINTS (admin)
+// ============================================================================
+
+/**
+ * Create suppression rule
+ * POST /api/suppressions
+ */
+router.post(
+  '/suppressions',
+  requireAdmin,
+  asyncHandler(async (req: Request, res: Response) => {
+    try {
+      const validatedData = suppressionRuleSchema.parse(req.body);
+
+      const suppressionService = getAlertSuppressionService();
+      const rule = await suppressionService.createRule({
+        name: validatedData.name,
+        description: validatedData.description,
+        metricSignatures: validatedData.metricSignatures,
+        pattern: validatedData.pattern,
+        startsAt: validatedData.startsAt ? new Date(validatedData.startsAt) : undefined,
+        endsAt: validatedData.endsAt ? new Date(validatedData.endsAt) : undefined,
+        maintenance: validatedData.maintenance ?? false,
+        enabled: validatedData.enabled ?? true,
+      });
+
+      res.status(201).json({
+        success: true,
+        rule,
+      });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        res.status(400).json({
+          success: false,
+          error: 'Validation failed',
+          details: error.errors,
+        });
+      } else {
+        throw error;
+      }
+    }
+  }),
+);
+
+/**
+ * List suppression rules
+ * GET /api/suppressions
+ */
+router.get(
+  '/suppressions',
+  requireAdmin,
+  asyncHandler(async (req: Request, res: Response) => {
+    const suppressionService = getAlertSuppressionService();
+    const rules = await suppressionService.listRules();
+
+    res.json({
+      success: true,
+      rules,
+      count: rules.length,
+    });
+  }),
+);
+
+/**
+ * Delete suppression rule
+ * DELETE /api/suppressions/:id
+ */
+router.delete(
+  '/suppressions/:id',
+  requireAdmin,
+  asyncHandler(async (req: Request, res: Response) => {
+    const suppressionService = getAlertSuppressionService();
+    const deleted = await suppressionService.deleteRule(req.params.id);
+
+    if (!deleted) {
+      return res.status(404).json({
+        success: false,
+        error: 'Suppression rule not found',
+      });
+    }
+
+    res.json({
+      success: true,
+      deleted: true,
+    });
   }),
 );
 

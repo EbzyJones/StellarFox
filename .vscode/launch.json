@@ -1,0 +1,127 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Backend (Node.js)",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/backend/node_modules/ts-node-dev/lib/index.js",
+      "args": ["--respawn", "src/index.ts"],
+      "cwd": "${workspaceFolder}/backend",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "protocol": "inspector",
+      "port": 9229,
+      "skipFiles": ["<node_internals>/**"],
+      "sourceMaps": true,
+      "outFiles": ["${workspaceFolder}/backend/dist/**/*.js"],
+      "restart": true,
+      "runtimeArgs": ["--max-old-space-size=4096"],
+      "env": {
+        "NODE_ENV": "development",
+        "DEBUG": "app:*"
+      },
+      "preLaunchTask": "backend-install"
+    },
+    {
+      "name": "Backend (Inspect Process)",
+      "type": "node",
+      "request": "attach",
+      "port": 9229,
+      "skipFiles": ["<node_internals>/**"],
+      "localRoot": "${workspaceFolder}/backend",
+      "remoteRoot": "${workspaceFolder}/backend"
+    },
+    {
+      "name": "Frontend (Next.js Dev)",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/frontend/node_modules/.bin/next",
+      "args": ["dev", "-p", "3000"],
+      "cwd": "${workspaceFolder}/frontend",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "protocol": "inspector",
+      "port": 9230,
+      "skipFiles": ["<node_internals>/**"],
+      "sourceMaps": true,
+      "restart": true,
+      "env": {
+        "NODE_ENV": "development"
+      },
+      "preLaunchTask": "frontend-install"
+    },
+    {
+      "name": "Frontend (Attach)",
+      "type": "node",
+      "request": "attach",
+      "port": 9230,
+      "skipFiles": ["<node_internals>/**"],
+      "localRoot": "${workspaceFolder}/frontend",
+      "remoteRoot": "${workspaceFolder}/frontend"
+    },
+    {
+      "name": "Indexer (Node.js)",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/indexer/node_modules/ts-node-dev/lib/index.js",
+      "args": ["--respawn", "src/index.ts"],
+      "cwd": "${workspaceFolder}/indexer",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "protocol": "inspector",
+      "port": 9231,
+      "skipFiles": ["<node_internals>/**"],
+      "sourceMaps": true,
+      "outFiles": ["${workspaceFolder}/indexer/dist/**/*.js"],
+      "restart": true,
+      "env": {
+        "NODE_ENV": "development"
+      },
+      "preLaunchTask": "indexer-install"
+    },
+    {
+      "name": "Backend + Frontend",
+      "type": "node",
+      "request": "launch",
+      "preLaunchTask": "start-full-stack",
+      "postDebugTask": "stop-full-stack"
+    },
+    {
+      "name": "Backend Tests",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/backend/node_modules/jest/bin/jest.js",
+      "args": ["--runInBand", "--no-coverage", "--watch"],
+      "cwd": "${workspaceFolder}/backend",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "protocol": "inspector",
+      "port": 9232,
+      "skipFiles": ["<node_internals>/**"],
+      "sourceMaps": true
+    },
+    {
+      "name": "Frontend Tests",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/frontend/node_modules/jest/bin/jest.js",
+      "args": ["--runInBand", "--no-coverage", "--watch"],
+      "cwd": "${workspaceFolder}/frontend",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "protocol": "inspector",
+      "port": 9233,
+      "skipFiles": ["<node_internals>/**"],
+      "sourceMaps": true
+    }
+  ],
+  "compounds": [
+    {
+      "name": "Full Stack (Backend + Frontend)",
+      "configurations": ["Backend (Node.js)", "Frontend (Next.js Dev)"],
+      "stopOnEntry": false,
+      "preLaunchTask": "verify-setup"
+    }
+  ]
+}

@@ -26,5 +26,13 @@
         "diagnostics": false
       }
     ]
-  }
+  },
+  "reporters": [
+    "default",
+    "./jest-flaky-reporter.js"
+  ],
+  "testTimeout": 30000,
+  "bail": 0,
+  "maxWorkers": "50%",
+  "setupFilesAfterEnv": ["<rootDir>/tests/setup.ts"]
 }
