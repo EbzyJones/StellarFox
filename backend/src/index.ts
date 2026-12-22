@@ -80,6 +80,12 @@ import { getDeploymentEnvironment, getDeploymentVersion } from "./config/deploym
 import { getCanaryMetricSnapshot } from "./services/canaryMetrics.service";
 import documentationRouter from "./routes/documentation.routes";
 import path from "path";
+import analyticsRouter from "./routes/analytics.routes";
+import alertingRouter from "./routes/alerting.routes";
+import { startSyntheticMonitoringCron } from "./cron/syntheticMonitoring.cron";
+import { startSloEvaluationCron } from "./cron/sloEvaluation.cron";
+import { startMonthlySloReportCron } from "./cron/monthlySloReport.cron";
+import { startCostIngestionCron } from "./cron/costIngestion.cron";
 
 // Initialise Sentry before any other code (captures unhandled rejections/exceptions)
 initSentry(env.SENTRY_DSN, env.NODE_ENV);
@@ -252,6 +258,11 @@ app.use("/api/payments", paymentsRouter);
 app.use("/api/security", securityRouter);
 app.use("/api/admin/secrets", secretsRouter);
 app.use("/api/docs", documentationRouter);
+// Observability: RUM ingestion, synthetic monitoring, SLO and cost endpoints.
+// RUM ingestion is intentionally unauthenticated (browser beacons) but is
+// covered by the /api rate limiter mounted above.
+app.use("/api/analytics", analyticsRouter);
+app.use("/api/alerts", alertingRouter);
 
 // Versioned API routes. The unversioned routes above remain available for
 // existing clients and retain their current response contracts.
@@ -272,6 +283,8 @@ apiV1Router.use("/admin", adminRouter);
 apiV1Router.use("/compliance", complianceRouter);
 apiV1Router.use("/payments", paymentsRouter);
 apiV1Router.use("/security", securityRouter);
+apiV1Router.use("/analytics", analyticsRouter);
+apiV1Router.use("/alerts", alertingRouter);
 app.use("/api/v1", apiV1Router);
 
 app.use("/api/batch", batchRouter);
@@ -351,6 +364,30 @@ const server = app.listen(PORT, () => {
   startAnomalyDetectionCron();
   startComplianceCron();
   startSecretRotationCron();
+
+  // Observability subsystems (synthetic monitoring, SLO evaluation, monthly
+  // SLO reporting, cost ingestion). Each is gated behind its own env flag.
+  const startedObservability: string[] = [];
+  if (process.env.ENABLE_SYNTHETIC_MONITORING !== 'false') {
+    startSyntheticMonitoringCron();
+    startedObservability.push('synthetic-monitoring');
+  }
+  if (process.env.ENABLE_SLO_EVALUATION !== 'false') {
+    startSloEvaluationCron();
+    startedObservability.push('slo-evaluation');
+  }
+  if (process.env.ENABLE_MONTHLY_SLO_REPORT !== 'false') {
+    startMonthlySloReportCron();
+    startedObservability.push('monthly-slo-report');
+  }
+  if (process.env.ENABLE_COST_INGESTION !== 'false') {
+    startCostIngestionCron();
+    startedObservability.push('cost-ingestion');
+  }
+  logger.info(
+    { subsystems: startedObservability },
+    "Observability subsystems started",
+  );
 });
 
 // Startup health check — catch misconfigured env vars or failed connections early

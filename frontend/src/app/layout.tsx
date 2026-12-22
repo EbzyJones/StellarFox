@@ -9,10 +9,12 @@ import { Header } from '../components/layout/Header';
 import { Breadcrumb } from '../components/layout/Breadcrumb';
 import { QueryProvider } from '../providers/QueryProvider';
 import { OfflineProvider } from '../providers/OfflineProvider';
+import { AnalyticsProvider } from '../providers/AnalyticsProvider';
 import { ToastProvider } from '../components/ui/ToastProvider';
 import { PWAInstallPrompt } from '../components/ui/PWAInstallPrompt';
 import { PWAUpdateBanner } from '../components/ui/PWAUpdateBanner';
 import { OfflineIndicator } from '../components/ui/OfflineIndicator';
+import { ErrorBoundary } from '../components/errors/ErrorBoundary';
 import './globals.css';
 
 const inter = Inter({ subsets: ['latin'] });
@@ -65,16 +67,33 @@ export default function RootLayout({ children }: { children: React.ReactNode }):
         />
       </head>
       <body className="bg-white dark:bg-gray-950 text-gray-900 dark:text-white min-h-screen transition-colors">
+        <ErrorBoundary level="global">
+          <QueryProvider>
+            <ToastProvider>
+              <OfflineProvider>
+                <Header />
+                <Breadcrumb />
+                {children}
+                {/* PWA UI — rendered client-side, harmless if SW not supported */}
+                <PWAInstallPrompt />
+                <PWAUpdateBanner />
+                <OfflineIndicator />
+              </OfflineProvider>
+            </ToastProvider>
+          </QueryProvider>
+        </ErrorBoundary>
         <QueryProvider>
           <ToastProvider>
             <OfflineProvider>
-              <Header />
-              <Breadcrumb />
-              {children}
+              <AnalyticsProvider
+                apiBaseUrl={process.env.NEXT_PUBLIC_API_URL ?? ''}
+                enableRum
+              >
+                <Header />
+                <Breadcrumb />
+                {children}
+              </AnalyticsProvider>
             </OfflineProvider>
-            <Header />
-            <Breadcrumb />
-            {children}
             {/* PWA UI — rendered client-side, harmless if SW not supported */}
             <PWAInstallPrompt />
             <PWAUpdateBanner />
