@@ -138,7 +138,29 @@ class DisputesController {
   }
 
   async reviewDispute(req: AuthenticatedRequest, res: Response, next: NextFunction) {
-  async listMyDisputes(req: AuthenticatedRequest, res: Response) {
+    try {
+      const { disputeId } = req.params;
+      const { adminNotes } = req.body;
+
+      const result = await pool.query(
+        `UPDATE disputes
+         SET status = 'reviewing', admin_notes = $1, reviewed_at = NOW()
+         WHERE id = $2 AND status = 'open'
+         RETURNING *`,
+        [adminNotes, disputeId],
+      );
+
+      if (result.rows.length === 0) {
+        return next(AppError.notFound('Dispute not found or already reviewed', ERROR_CODES.NOT_FOUND));
+      }
+
+      return res.status(200).json({ success: true, data: result.rows[0] });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async listMyDisputes(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
       const userId = req.userId || req.user?.userId;
       if (!userId) {
@@ -171,29 +193,6 @@ class DisputesController {
     } catch (error) {
       logger.error(error instanceof Error ? error : new Error(String(error)), 'DisputesController.listMyDisputes');
       return res.status(500).json({ success: false, message: 'Internal server error' });
-    }
-  }
-
-  async reviewDispute(req: AuthenticatedRequest, res: Response) {
-    try {
-      const { disputeId } = req.params;
-      const { adminNotes } = req.body;
-
-      const result = await pool.query(
-        `UPDATE disputes
-         SET status = 'reviewing', admin_notes = $1, reviewed_at = NOW()
-         WHERE id = $2 AND status = 'open'
-         RETURNING *`,
-        [adminNotes, disputeId],
-      );
-
-      if (result.rows.length === 0) {
-        return next(AppError.notFound('Dispute not found or already reviewed', ERROR_CODES.NOT_FOUND));
-      }
-
-      return res.status(200).json({ success: true, data: result.rows[0] });
-    } catch (error) {
-      next(error);
     }
   }
 
