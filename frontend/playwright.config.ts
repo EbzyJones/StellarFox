@@ -14,8 +14,23 @@ export default defineConfig({
   use: {
     baseURL: process.env.PLAYWRIGHT_BASE_URL ?? 'http://localhost:3000',
     trace: 'on-first-retry',
+    // Accessibility testing settings
+    reducedMotion: 'reduce', // For testing motion preferences
   },
+  webServer: undefined, // Set to your dev server if needed
   projects: [
-    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+    {
+      name: 'chromium',
+      use: { ...devices['Desktop Chrome'] },
+    },
+    {
+      name: 'a11y-audit',
+      use: {
+        ...devices['Desktop Chrome'],
+        // Accessibility-specific settings
+        colorScheme: 'light',
+      },
+      testMatch: ['**/*a11y*.spec.ts'],
+    },
   ],
 });
