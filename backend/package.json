@@ -27,7 +27,17 @@
     "test:unit": "jest --testPathIgnorePatterns='tests/(integration|e2e)/|\\.(integration|e2e)\\.test\\.ts$'",
     "test:integration": "jest --runInBand --testPathPatterns='tests/integration|\\.integration\\.test\\.ts$'",
     "test:e2e": "jest --runInBand --testPathPatterns=tests/e2e",
-    "test:coverage": "jest --coverage --testPathIgnorePatterns='tests/(integration|e2e)/|\\.(integration|e2e)\\.test\\.ts$'"
+    "test:coverage": "jest --coverage --testPathIgnorePatterns='tests/(integration|e2e)/|\\.(integration|e2e)\\.test\\.ts$'",
+    "test:flaky:detect": "ts-node scripts/flaky-test-detector.ts --reruns 10",
+    "test:flaky:detect:quick": "ts-node scripts/flaky-test-detector.ts --reruns 5",
+    "test:flaky:detect:thorough": "ts-node scripts/flaky-test-detector.ts --reruns 20",
+    "test:flaky:detect:pattern": "ts-node scripts/flaky-test-detector.ts --pattern",
+    "test:quarantine:list": "ts-node scripts/manage-quarantine.ts list",
+    "test:quarantine:report": "ts-node scripts/manage-quarantine.ts report",
+    "test:quarantine:add": "ts-node scripts/manage-quarantine.ts add",
+    "test:quarantine:resolve": "ts-node scripts/manage-quarantine.ts resolve",
+    "test:quarantine:export": "ts-node scripts/manage-quarantine.ts export",
+    "test:reliability": "npm run test -- --verbose 2>&1 | tee test-output.log && npm run test:quarantine:report"
   },
   "dependencies": {
     "@sentry/node": "10.68.0",
@@ -64,6 +74,7 @@
     "@apidevtools/swagger-parser": "^12.1.0",
     "@stellar/stellar-sdk": "^15.0.1",
     "@types/cors": "^2.8.19",
+    "chalk": "^4.1.2",
     "@types/express": "^5.0.6",
     "@types/ioredis": "^4.28.10",
     "@types/jest": "^30.0.0",
