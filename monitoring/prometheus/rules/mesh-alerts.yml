@@ -1,0 +1,200 @@
+# ============================================================
+# Service mesh alerting rules — StellarFox / Linkerd
+# ============================================================
+#
+# These rules fire on:
+#   - mTLS degradation (unencrypted traffic in the mesh)
+#   - Linkerd proxy saturation
+#   - Mesh-layer rate limiting rejections
+#   - Service-to-service error rates (from Linkerd proxy metrics)
+#   - Distributed tracing pipeline health
+# ============================================================
+
+groups:
+  # ── mTLS integrity ──────────────────────────────────────────
+  - name: stellarfox-mesh-mtls
+    interval: 30s
+    rules:
+      # Fire if any meshed service-to-service traffic is NOT encrypted.
+      # linkerd_tcp_open_connections includes the direction and tls label.
+      - alert: MeshUnencryptedTrafficDetected
+        expr: |
+          sum by (direction, pod, namespace) (
+            rate(linkerd_tcp_open_connections{
+              namespace="stellarfox",
+              tls!="true"
+            }[5m])
+          ) > 0
+        for: 2m
+        labels:
+          severity: critical
+          service: mesh
+        annotations:
+          summary: 'StellarFox unencrypted mesh traffic detected'
+          description: >-
+            Linkerd proxy on {{ $labels.pod }} ({{ $labels.namespace }}) is
+            forwarding unencrypted traffic in direction {{ $labels.direction }}.
+            This means either an unmeshed client is connecting or mTLS negotiation
+            has failed. Inspect with: linkerd viz edges deploy -n stellarfox
+          runbook: 'docs/service-mesh.md#mtls-troubleshooting'
+
+      # Warn if the success rate of mTLS handshakes drops, which could
+      # indicate certificate rotation problems.
+      - alert: MeshCertificateIssue
+        expr: |
+          increase(linkerd_identity_cert_expiry_timestamp_seconds[1h]) == 0
+            and on() (time() + 3600 >
+              min(linkerd_identity_cert_expiry_timestamp_seconds))
+        for: 5m
+        labels:
+          severity: warning
+          service: mesh
+        annotations:
+          summary: 'Linkerd certificate expiry imminent'
+          description: >-
+            A Linkerd identity certificate will expire within the next hour and
+            has not been refreshed. Certificate rotation may be failing.
+          runbook: 'docs/service-mesh.md#certificate-rotation'
+
+  # ── Proxy performance ────────────────────────────────────────
+  - name: stellarfox-mesh-proxy
+    interval: 30s
+    rules:
+      # Linkerd proxy adds latency; alert if p99 proxy overhead exceeds
+      # 10ms (the target is <10% of a typical 100ms request budget).
+      - alert: MeshProxyLatencyHigh
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le, pod, namespace) (
+              rate(linkerd_outbound_response_latency_ms_bucket{
+                namespace="stellarfox"
+              }[5m])
+            )
+          ) > 10
+        for: 10m
+        labels:
+          severity: warning
+          service: mesh
+        annotations:
+          summary: 'Linkerd proxy p99 latency above 10ms'
+          description: >-
+            Proxy overhead on {{ $labels.pod }} is {{ $value | humanizeDuration }}
+            at the 99th percentile. This may exceed the <10% overhead target if
+            application latency is low. Check proxy CPU limits.
+          runbook: 'docs/service-mesh.md#proxy-performance'
+
+      # Proxy CPU saturation — indicates proxy CPU limits are too tight.
+      - alert: MeshProxyCPUSaturation
+        expr: |
+          sum by (pod, namespace) (
+            rate(process_cpu_seconds_total{
+              container="linkerd-proxy",
+              namespace="stellarfox"
+            }[5m])
+          ) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+          service: mesh
+        annotations:
+          summary: 'Linkerd proxy consuming >800m CPU'
+          description: >-
+            Proxy on {{ $labels.pod }} is consuming {{ $value | humanize }} CPU cores.
+            Increase the proxy CPU limit annotation to avoid throttling.
+          runbook: 'docs/service-mesh.md#proxy-performance'
+
+  # ── Mesh-layer request errors ────────────────────────────────
+  - name: stellarfox-mesh-errors
+    interval: 30s
+    rules:
+      # High error rate on outbound connections from frontend→backend.
+      - alert: MeshServiceErrorRateHigh
+        expr: |
+          sum by (dst_namespace, dst_deployment, namespace) (
+            rate(linkerd_http_response_total{
+              namespace="stellarfox",
+              status_code=~"5.."
+            }[5m])
+          )
+            /
+          clamp_min(
+            sum by (dst_namespace, dst_deployment, namespace) (
+              rate(linkerd_http_response_total{
+                namespace="stellarfox"
+              }[5m])
+            ),
+            0.001
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          service: mesh
+        annotations:
+          summary: 'StellarFox mesh service error rate above 5%'
+          description: >-
+            {{ $value | humanizePercentage }} of requests from
+            {{ $labels.namespace }}/{{ $labels.dst_deployment }} are returning 5xx.
+            Use `linkerd viz stat deploy -n stellarfox` to investigate.
+          runbook: 'docs/service-mesh.md#error-budget'
+
+      # Mesh-layer rate limit rejections (429s generated by the proxy).
+      - alert: MeshRateLimitRejections
+        expr: |
+          sum by (pod, namespace) (
+            rate(linkerd_http_response_total{
+              namespace="stellarfox",
+              status_code="429"
+            }[1m])
+          ) > 10
+        for: 2m
+        labels:
+          severity: warning
+          service: mesh
+        annotations:
+          summary: 'StellarFox mesh rate limiter rejecting requests'
+          description: >-
+            {{ $value | humanize }} req/s are being rejected with 429 on
+            {{ $labels.pod }}. The HTTPLocalRateLimitPolicy limits may need
+            adjustment. Check traffic patterns before raising limits.
+          runbook: 'docs/service-mesh.md#rate-limiting'
+
+  # ── Distributed tracing pipeline ────────────────────────────
+  - name: stellarfox-tracing
+    interval: 30s
+    rules:
+      # OTel collector dropping spans indicates backpressure.
+      - alert: TracingSpanDropRate
+        expr: |
+          sum(rate(otelcol_processor_dropped_spans_total[5m])) > 100
+        for: 5m
+        labels:
+          severity: warning
+          service: tracing
+        annotations:
+          summary: 'OTel collector dropping spans'
+          description: >-
+            {{ $value | humanize }} spans/s are being dropped by the OTel
+            collector processor chain. The batch processor may be overloaded
+            or Tempo is unavailable.
+          runbook: 'docs/service-mesh.md#tracing-troubleshooting'
+
+      # Tempo query latency degrading trace visibility.
+      - alert: TracingTempoHighQueryLatency
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (
+              rate(tempo_request_duration_seconds_bucket{
+                route=~".*search.*|.*trace.*"
+              }[5m])
+            )
+          ) > 5
+        for: 5m
+        labels:
+          severity: warning
+          service: tracing
+        annotations:
+          summary: 'Tempo trace query p95 latency above 5s'
+          description: >-
+            Grafana queries for distributed traces are taking more than 5s.
+            Tempo storage may need compaction or additional resources.
+          runbook: 'docs/service-mesh.md#tempo-maintenance'

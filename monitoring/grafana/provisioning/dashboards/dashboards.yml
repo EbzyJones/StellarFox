@@ -113,3 +113,15 @@ providers:
     options:
       path: /var/lib/grafana/dashboards/cost.json
       foldersFromFilesStructure: false
+
+  - name: stellarfox-service-mesh
+    orgId: 1
+    folder: BANKERCHANGER
+    folderUid: bankerchanger
+    type: file
+    disableDeletion: false
+    allowUiUpdates: true
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards/service-mesh.json
+      foldersFromFilesStructure: false

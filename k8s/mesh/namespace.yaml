@@ -1,0 +1,14 @@
+---
+# Namespace for StellarFox workloads
+# linkerd.io/inject: enabled causes the proxy to be injected into every pod
+# in this namespace without requiring per-deployment annotations.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: stellarfox
+  labels:
+    linkerd.io/inject: enabled
+    # Pod security level — Linkerd's proxy requires the restricted profile
+    # with the NET_BIND_SERVICE capability exception.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted

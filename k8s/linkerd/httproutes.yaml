@@ -1,0 +1,190 @@
+---
+# ============================================================
+# HTTPRoute traffic management — StellarFox / Linkerd
+# ============================================================
+#
+# Uses Gateway API v1 HTTPRoute resources interpreted by the
+# Linkerd control plane (policy.linkerd.io route extension).
+#
+# Route hierarchy:
+#   backend-health      — /health  (read-only, retry + 5s timeout)
+#   backend-api-read    — GET /api/** (safe reads, 10s timeout, 1 retry)
+#   backend-api-write   — POST|PUT|PATCH|DELETE /api/** (no retry, 15s timeout)
+#   backend-auth        — /auth/** (no retry, strict 8s timeout)
+#   backend-metrics     — /metrics (no retry, 5s timeout, internal only)
+#   backend-ws          — /ws (long-lived, 0 timeout = none)
+# ============================================================
+
+# ── Health endpoint ───────────────────────────────────────────
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: backend-health
+  namespace: stellarfox
+  annotations:
+    # Retry on 503 once — covers proxy startup races and rolling restarts.
+    retry.linkerd.io/http: "503"
+    retry.linkerd.io/limit: "1"
+    timeout.linkerd.io/request: 5s
+spec:
+  parentRefs:
+    - name: backend
+      group: core
+      kind: Service
+      port: 3001
+  rules:
+    - matches:
+        - method:
+            type: Exact
+            value: GET
+          path:
+            type: Exact
+            value: /health
+
+---
+# ── Safe API reads ─────────────────────────────────────────────
+# GET requests to /api/ are idempotent; one retry is safe.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: backend-api-read
+  namespace: stellarfox
+  annotations:
+    retry.linkerd.io/http: "503,504"
+    retry.linkerd.io/limit: "1"
+    retry.linkerd.io/on-connection-failure: "true"
+    timeout.linkerd.io/request: 10s
+    timeout.linkerd.io/response: 10s
+spec:
+  parentRefs:
+    - name: backend
+      group: core
+      kind: Service
+      port: 3001
+  rules:
+    - matches:
+        - method:
+            type: Exact
+            value: GET
+          path:
+            type: PathPrefix
+            value: /api/
+
+---
+# ── State-changing API writes ──────────────────────────────────
+# No retries on write operations — idempotency cannot be assumed.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: backend-api-write
+  namespace: stellarfox
+  annotations:
+    timeout.linkerd.io/request: 15s
+    timeout.linkerd.io/response: 15s
+spec:
+  parentRefs:
+    - name: backend
+      group: core
+      kind: Service
+      port: 3001
+  rules:
+    - matches:
+        - method:
+            type: Exact
+            value: POST
+          path:
+            type: PathPrefix
+            value: /api/
+    - matches:
+        - method:
+            type: Exact
+            value: PUT
+          path:
+            type: PathPrefix
+            value: /api/
+    - matches:
+        - method:
+            type: Exact
+            value: PATCH
+          path:
+            type: PathPrefix
+            value: /api/
+    - matches:
+        - method:
+            type: Exact
+            value: DELETE
+          path:
+            type: PathPrefix
+            value: /api/
+
+---
+# ── Authentication routes ──────────────────────────────────────
+# Auth endpoints are write-like; strict timeout, no retry.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: backend-auth
+  namespace: stellarfox
+  annotations:
+    timeout.linkerd.io/request: 8s
+spec:
+  parentRefs:
+    - name: backend
+      group: core
+      kind: Service
+      port: 3001
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /auth/
+
+---
+# ── WebSocket upgrade ──────────────────────────────────────────
+# Linkerd 2.14+ supports HTTP/1.1 upgrades. Set a very long idle
+# timeout rather than a request timeout for long-lived connections.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: backend-websocket
+  namespace: stellarfox
+  annotations:
+    # 0 = no request timeout for upgraded connections
+    timeout.linkerd.io/request: 0s
+spec:
+  parentRefs:
+    - name: backend
+      group: core
+      kind: Service
+      port: 3001
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /ws
+
+---
+# ── Indexer API routes ─────────────────────────────────────────
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: indexer-api-read
+  namespace: stellarfox
+  annotations:
+    retry.linkerd.io/http: "503"
+    retry.linkerd.io/limit: "2"
+    timeout.linkerd.io/request: 20s
+spec:
+  parentRefs:
+    - name: indexer
+      group: core
+      kind: Service
+      port: 3002
+  rules:
+    - matches:
+        - method:
+            type: Exact
+            value: GET
+          path:
+            type: PathPrefix
+            value: /

@@ -1,0 +1,303 @@
+---
+# ============================================================
+# OpenTelemetry Collector — StellarFox
+# ============================================================
+#
+# Receives OTLP traces from:
+#   - Application pods (HTTP/gRPC OTLP)
+#   - Linkerd proxies (OpenCensus receiver, Linkerd default)
+#
+# Exports to:
+#   - Grafana Tempo  (trace storage + query)
+#   - Prometheus     (span metrics via spanmetricsconnector)
+#
+# Namespace: monitoring  (separate from stellarfox workloads)
+# The backend proxy annotation points at this collector:
+#   config.linkerd.io/trace-collector: otel-collector.monitoring.svc.cluster.local:4317
+# ============================================================
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    # The collector itself does NOT need a Linkerd proxy injection
+    # (it is infrastructure), but we keep the namespace label off
+    # so control-plane components in monitoring aren't auto-injected.
+    linkerd.io/inject: disabled
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-config
+  namespace: monitoring
+data:
+  config.yaml: |
+    # ── Receivers ──────────────────────────────────────────────
+    receivers:
+      # OTLP over gRPC — Linkerd proxy trace emission and app SDK
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+            cors:
+              allowed_origins: ["*"]
+
+      # OpenCensus — Linkerd 2.x proxy default trace format
+      opencensus:
+        endpoint: 0.0.0.0:55678
+
+      # Prometheus scrape of collector's own metrics
+      prometheus:
+        config:
+          scrape_configs:
+            - job_name: otel-collector
+              scrape_interval: 15s
+              static_configs:
+                - targets: ["localhost:8888"]
+
+    # ── Processors ─────────────────────────────────────────────
+    processors:
+      # Batch spans for efficiency; flush every 5s or 512 spans.
+      batch:
+        timeout: 5s
+        send_batch_size: 512
+        send_batch_max_size: 1024
+
+      # Drop internal health check spans to reduce noise.
+      filter/drop_health:
+        traces:
+          span:
+            - 'attributes["http.target"] == "/health"'
+            - 'attributes["http.url"] == "/health"'
+
+      # Add service mesh context attributes to every span.
+      attributes/mesh_context:
+        actions:
+          - key: mesh.name
+            value: linkerd
+            action: insert
+          - key: deployment.environment
+            value: production
+            action: upsert
+
+      # Resource detection — add k8s node/pod metadata.
+      resourcedetection:
+        detectors: [env, k8snode]
+        timeout: 2s
+        override: false
+
+      # Memory limiter prevents OOM on traffic spikes.
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: 400
+        spike_limit_mib: 100
+
+    # ── Connectors ─────────────────────────────────────────────
+    connectors:
+      # spanmetrics converts trace spans to Prometheus histograms
+      # so Grafana can show latency per service/route without a
+      # separate instrumentation library.
+      spanmetrics:
+        namespace: traces
+        histogram:
+          explicit:
+            buckets: [5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s]
+        dimensions:
+          - name: http.method
+          - name: http.status_code
+          - name: http.target
+          - name: service.name
+          - name: service.version
+        exemplars:
+          enabled: true
+        metrics_flush_interval: 15s
+
+    # ── Exporters ──────────────────────────────────────────────
+    exporters:
+      # Grafana Tempo via OTLP gRPC
+      otlp/tempo:
+        endpoint: tempo.monitoring.svc.cluster.local:4317
+        tls:
+          insecure: true
+        retry_on_failure:
+          enabled: true
+          initial_interval: 5s
+          max_interval: 30s
+          max_elapsed_time: 300s
+
+      # Prometheus exporter for spanmetrics output
+      prometheus:
+        endpoint: "0.0.0.0:8889"
+        namespace: traces
+        enable_open_metrics: true
+
+      # Debug exporter (verbose in dev; set level: basic in prod)
+      debug:
+        verbosity: basic
+
+    # ── Service pipeline ───────────────────────────────────────
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp, opencensus]
+          processors:
+            - memory_limiter
+            - filter/drop_health
+            - attributes/mesh_context
+            - resourcedetection
+            - batch
+          exporters: [otlp/tempo, spanmetrics, debug]
+
+        metrics:
+          receivers: [prometheus, spanmetrics]
+          processors: [memory_limiter, batch]
+          exporters: [prometheus]
+
+      telemetry:
+        logs:
+          level: warn
+        metrics:
+          level: detailed
+          address: 0.0.0.0:8888
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: otel-collector
+  namespace: monitoring
+---
+# RBAC to allow the collector to read k8s pod metadata
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: otel-collector
+rules:
+  - apiGroups: [""]
+    resources: [nodes, nodes/proxy, services, endpoints, pods]
+    verbs: [get, list, watch]
+  - apiGroups: [extensions, networking.k8s.io]
+    resources: [ingresses]
+    verbs: [get, list, watch]
+  - nonResourceURLs: [/metrics]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: otel-collector
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: otel-collector
+subjects:
+  - kind: ServiceAccount
+    name: otel-collector
+    namespace: monitoring
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  namespace: monitoring
+  labels:
+    app: otel-collector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: otel-collector
+  template:
+    metadata:
+      labels:
+        app: otel-collector
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8888"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: otel-collector
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: otel-collector
+          image: otel/opentelemetry-collector-contrib:0.102.0
+          args:
+            - --config=/conf/config.yaml
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+            - name: otlp-http
+              containerPort: 4318
+            - name: opencensus
+              containerPort: 55678
+            - name: metrics
+              containerPort: 8888
+            - name: spanmetrics
+              containerPort: 8889
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /conf
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            periodSeconds: 15
+      volumes:
+        - name: config
+          configMap:
+            name: otel-collector-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+  namespace: monitoring
+  labels:
+    app: otel-collector
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "8889"
+    prometheus.io/path: "/metrics"
+spec:
+  type: ClusterIP
+  selector:
+    app: otel-collector
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
+    - name: opencensus
+      port: 55678
+      targetPort: opencensus
+    - name: internal-metrics
+      port: 8888
+      targetPort: metrics
+    - name: spanmetrics
+      port: 8889
+      targetPort: spanmetrics

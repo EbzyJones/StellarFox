@@ -1,0 +1,153 @@
+# ============================================================
+# Prometheus configuration — StellarFox with Linkerd service mesh
+# ============================================================
+#
+# This file augments the base prometheus.yml with scrape targets
+# for the Linkerd control plane, Linkerd proxy sidecars, the
+# OpenTelemetry collector, and Grafana Tempo.
+#
+# In Kubernetes: use this file or merge it into the base config.
+# In Docker Compose (local dev): metrics come from the app only;
+# the mesh scrape jobs are no-ops locally.
+#
+# Scrape target map:
+#   prometheus              localhost:9090
+#   bankerchanger-backend   backend:3001       /metrics
+#   linkerd-controller      linkerd-dst:9996   (k8s: pod annotations)
+#   linkerd-proxy           pod annotations    /metrics port 4191
+#   otel-collector          otel-collector:8888 /metrics
+#   otel-spanmetrics        otel-collector:8889 /metrics
+#   tempo                   tempo:3200          /metrics
+# ============================================================
+
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    monitor: stellarfox
+    env: production
+    mesh: linkerd
+
+rule_files:
+  - '/etc/prometheus/rules/*.yml'
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - 'alertmanager:9093'
+      timeout: 10s
+
+remote_write:
+  # Remote write enables Tempo metrics-generator to write span-derived
+  # RED metrics into Prometheus.
+  - url: http://localhost:9090/api/v1/write
+    queue_config:
+      max_samples_per_send: 10000
+      max_shards: 10
+      capacity: 20000
+
+scrape_configs:
+  # ── Prometheus self-monitoring ──────────────────────────────
+  - job_name: prometheus
+    static_configs:
+      - targets: [localhost:9090]
+        labels:
+          service: prometheus
+
+  # ── StellarFox backend ──────────────────────────────────────
+  - job_name: stellarfox-backend
+    metrics_path: /metrics
+    scheme: http
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    static_configs:
+      - targets: [backend:3001]
+        labels:
+          service: backend
+          namespace: stellarfox
+
+  # ── Linkerd control-plane components ───────────────────────
+  # In Kubernetes the control plane pods are auto-discovered via
+  # pod annotations. This static config covers docker-compose
+  # local testing where linkerd is not present (empty).
+  - job_name: linkerd-controller
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [linkerd]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        action: keep
+        regex: admin-http
+      - source_labels: [__meta_kubernetes_pod_label_linkerd_io_control_plane_component]
+        action: replace
+        target_label: component
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+
+  # ── Linkerd proxy sidecars (all namespaces) ─────────────────
+  # Every meshed pod exposes proxy metrics on port 4191 /metrics.
+  - job_name: linkerd-proxy
+    kubernetes_sd_configs:
+      - role: pod
+    relabel_configs:
+      # Only scrape pods with the proxy injection annotation.
+      - source_labels: [__meta_kubernetes_pod_annotation_linkerd_io_proxy_version]
+        action: keep
+        regex: .+
+      - source_labels: [__address__]
+        action: replace
+        regex: (.+)(?::\d+)
+        replacement: $1:4191
+        target_label: __address__
+      - action: labelmap
+        regex: __meta_kubernetes_pod_label_(.+)
+      - source_labels: [__meta_kubernetes_namespace]
+        action: replace
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        action: replace
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        action: replace
+        target_label: service
+    metrics_path: /metrics
+    scrape_interval: 15s
+
+  # ── Linkerd service-mesh viz extension ──────────────────────
+  - job_name: linkerd-viz
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [linkerd-viz]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        action: keep
+        regex: admin-http
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+
+  # ── OpenTelemetry Collector — internal metrics ───────────────
+  - job_name: otel-collector
+    static_configs:
+      - targets: [otel-collector.monitoring:8888]
+        labels:
+          service: otel-collector
+
+  # ── OpenTelemetry Collector — span-derived RED metrics ───────
+  - job_name: otel-spanmetrics
+    static_configs:
+      - targets: [otel-collector.monitoring:8889]
+        labels:
+          service: otel-spanmetrics
+
+  # ── Grafana Tempo ────────────────────────────────────────────
+  - job_name: tempo
+    static_configs:
+      - targets: [tempo.monitoring:3200]
+        labels:
+          service: tempo

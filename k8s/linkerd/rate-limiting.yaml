@@ -1,0 +1,92 @@
+---
+# ============================================================
+# Mesh-layer rate limiting — StellarFox / Linkerd 2.14+
+# ============================================================
+#
+# HTTPLocalRateLimitPolicy enforces limits at the destination proxy
+# (inbound side of the backend pod) independently of the application
+# rate limiter.  The two layers are complementary:
+#
+#   1. Mesh layer (here)  — protects the pod from traffic floods,
+#      DoS, and intra-cluster abuse before the request reaches Node.
+#   2. App layer (rate-limit.middleware.ts) — per-user sliding-window
+#      limits with Redis; more context-aware.
+#
+# Limits are intentionally generous to avoid interfering with
+# legitimate burst traffic.  Tighten them once real usage patterns
+# are known.
+#
+# Reference: https://linkerd.io/2.14/tasks/rate-limiting/
+# ============================================================
+
+# ── Global inbound limit for the backend ─────────────────────
+apiVersion: policy.linkerd.io/v1alpha1
+kind: HTTPLocalRateLimitPolicy
+metadata:
+  name: backend-global-ratelimit
+  namespace: stellarfox
+spec:
+  targetRef:
+    group: policy.linkerd.io
+    kind: Server
+    name: backend-api
+  # Allow up to 1000 requests/second across all callers into one pod.
+  # With 2 replicas this gives 2000 rps total before the mesh drops requests.
+  total:
+    requestsPerSecond: 1000
+  # Per-identity limit: one calling service cannot consume all capacity.
+  identity:
+    requestsPerSecond: 500
+
+---
+# ── Auth endpoint tighter limit ───────────────────────────────
+# /auth/** routes have their own Server; apply a stricter limit to
+# slow credential-stuffing even if the app-layer limiter is bypassed.
+apiVersion: policy.linkerd.io/v1beta3
+kind: Server
+metadata:
+  name: backend-auth-server
+  namespace: stellarfox
+spec:
+  podSelector:
+    matchLabels:
+      app: stellarfox-backend
+  # Auth routes land on the same port 3001; the distinction is in
+  # the HTTPRoute match, not a separate port.  We can still attach
+  # a rate limit policy to the top-level Server for the port.
+  port: http
+  proxyProtocol: HTTP/1
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: HTTPLocalRateLimitPolicy
+metadata:
+  name: backend-auth-ratelimit
+  namespace: stellarfox
+spec:
+  targetRef:
+    group: policy.linkerd.io
+    kind: Server
+    name: backend-auth-server
+  # 20 auth requests/second per pod is generous; brute-force attacks
+  # typically need far higher rates to be effective.
+  total:
+    requestsPerSecond: 20
+  identity:
+    requestsPerSecond: 10
+
+---
+# ── Indexer limit ─────────────────────────────────────────────
+apiVersion: policy.linkerd.io/v1alpha1
+kind: HTTPLocalRateLimitPolicy
+metadata:
+  name: indexer-ratelimit
+  namespace: stellarfox
+spec:
+  targetRef:
+    group: policy.linkerd.io
+    kind: Server
+    name: indexer-api
+  total:
+    requestsPerSecond: 100
+  identity:
+    requestsPerSecond: 80
