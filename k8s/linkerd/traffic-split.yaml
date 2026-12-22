@@ -1,0 +1,174 @@
+---
+# ============================================================
+# Traffic splitting — canary / blue-green for StellarFox backend
+# ============================================================
+#
+# Uses Gateway API HTTPRoute weighted backendRefs to split traffic
+# between stable and canary backend deployments.
+#
+# Default state: 100% stable, 0% canary.
+# Promote canary by editing the weight values and re-applying.
+# Automate promotion via the CI/CD workflow with a progressive
+# rollout controller (Argo Rollouts or Flagger).
+#
+# Usage:
+#   # Start canary at 5%
+#   kubectl -n stellarfox patch httproute backend-canary \
+#     --type=json \
+#     -p='[{"op":"replace","path":"/spec/rules/0/backendRefs/0/weight","value":95},
+#          {"op":"replace","path":"/spec/rules/0/backendRefs/1/weight","value":5}]'
+#
+#   # Promote to 50/50
+#   kubectl -n stellarfox patch httproute backend-canary \
+#     --type=json \
+#     -p='[{"op":"replace","path":"/spec/rules/0/backendRefs/0/weight","value":50},
+#          {"op":"replace","path":"/spec/rules/0/backendRefs/1/weight","value":50}]'
+#
+#   # Complete rollout
+#   kubectl -n stellarfox patch httproute backend-canary \
+#     --type=json \
+#     -p='[{"op":"replace","path":"/spec/rules/0/backendRefs/0/weight","value":0},
+#          {"op":"replace","path":"/spec/rules/0/backendRefs/1/weight","value":100}]'
+# ============================================================
+
+# Stable backend service (points at v1 pods via label selector)
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-stable
+  namespace: stellarfox
+  labels:
+    app: stellarfox-backend
+    track: stable
+spec:
+  type: ClusterIP
+  selector:
+    app: stellarfox-backend
+    version: v1
+  ports:
+    - name: http
+      port: 3001
+      targetPort: http
+
+---
+# Canary backend service (points at v2 pods when deployed)
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-canary
+  namespace: stellarfox
+  labels:
+    app: stellarfox-backend
+    track: canary
+spec:
+  type: ClusterIP
+  selector:
+    app: stellarfox-backend
+    version: v2
+  ports:
+    - name: http
+      port: 3001
+      targetPort: http
+
+---
+# HTTPRoute that performs weighted traffic split.
+# Initially 100% stable; adjust weights to begin a canary rollout.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: backend-canary-split
+  namespace: stellarfox
+  annotations:
+    # Canary traffic also gets retry/timeout policy on reads.
+    timeout.linkerd.io/request: 10s
+spec:
+  parentRefs:
+    # This route is attached to the logical "backend" service so the
+    # frontend's existing DNS resolution (backend:3001) is unchanged.
+    - name: backend
+      group: core
+      kind: Service
+      port: 3001
+  rules:
+    - backendRefs:
+        - name: backend-stable
+          port: 3001
+          weight: 100
+        - name: backend-canary
+          port: 3001
+          weight: 0
+
+---
+# ── Linkerd ServiceProfile ─────────────────────────────────────
+# Provides per-route metrics, retries and timeouts in older Linkerd
+# versions and coexists with HTTPRoute in 2.14+.  Useful for the
+# Linkerd Viz dashboard route breakdown.
+apiVersion: linkerd.io/v1alpha2
+kind: ServiceProfile
+metadata:
+  name: backend.stellarfox.svc.cluster.local
+  namespace: stellarfox
+spec:
+  routes:
+    - name: GET /health
+      condition:
+        method: GET
+        pathRegex: /health
+      isRetryable: true
+      timeout: 5000ms
+
+    - name: GET /api/{resource}
+      condition:
+        method: GET
+        pathRegex: /api/.*
+      isRetryable: true
+      timeout: 10000ms
+
+    - name: POST /api/{resource}
+      condition:
+        method: POST
+        pathRegex: /api/.*
+      isRetryable: false
+      timeout: 15000ms
+
+    - name: PUT /api/{resource}
+      condition:
+        method: PUT
+        pathRegex: /api/.*
+      isRetryable: false
+      timeout: 15000ms
+
+    - name: PATCH /api/{resource}
+      condition:
+        method: PATCH
+        pathRegex: /api/.*
+      isRetryable: false
+      timeout: 15000ms
+
+    - name: DELETE /api/{resource}
+      condition:
+        method: DELETE
+        pathRegex: /api/.*
+      isRetryable: false
+      timeout: 15000ms
+
+    - name: POST /auth/login
+      condition:
+        method: POST
+        pathRegex: /auth/login
+      isRetryable: false
+      timeout: 8000ms
+
+    - name: POST /auth/register
+      condition:
+        method: POST
+        pathRegex: /auth/register
+      isRetryable: false
+      timeout: 8000ms
+
+    - name: GET /metrics
+      condition:
+        method: GET
+        pathRegex: /metrics
+      isRetryable: true
+      timeout: 5000ms
