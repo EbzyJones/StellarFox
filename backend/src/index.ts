@@ -48,6 +48,8 @@ import referralsRouter from "./routes/referrals.routes";
 import leaderboardRouter from "./routes/leaderboard.routes";
 import { getPortfolio, getPlatformStats } from "./api/controllers/MarketController";
 import claimsRouter from "./routes/bet.routes";
+import blockchainAnalyticsRouter from "./routes/blockchainAnalytics.routes";
+import forecastingRouter from "./routes/forecasting.routes";
 import { startAutoResolutionCron, startAutoLockCron } from "./cron/autoResolution.cron";
 import { startProbabilitySnapshotCron } from "./cron/probabilitySnapshot.cron";
 import { startCleanupCron } from "./cron/cleanup.cron";
@@ -289,6 +291,8 @@ app.use("/api/v1", apiV1Router);
 
 app.use("/api/batch", batchRouter);
 app.use("/api/v1/health", systemHealthRouter);
+app.use("/api/blockchain", blockchainAnalyticsRouter);
+app.use("/api/forecast", forecastingRouter);
 app.use("/api/pool", connectionPoolRouter);
 app.use("/api/observability", observabilityRouter);
 app.use("/api/deployment", deploymentRouter);
