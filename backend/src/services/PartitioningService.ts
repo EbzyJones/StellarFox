@@ -253,7 +253,7 @@ export class PartitioningService {
       const createPartition = `
         CREATE TABLE IF NOT EXISTS ${partitionName}
         PARTITION OF ${tableName}
-        FOR VALUES FROM ('${nextMonth.toISOString().split('T')[0']}')
+        FOR VALUES FROM ('${nextMonth.toISOString().split('T')[0]}')
         TO ('${endDate.toISOString().split('T')[0]}');
       `;
 

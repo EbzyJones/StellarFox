@@ -1,0 +1,214 @@
+{
+  "examples": {
+    "simple_api": {
+      "description": "Simple CRUD API for a resource",
+      "config": {
+        "type": "api",
+        "name": "products",
+        "resource": "Product",
+        "methods": [
+          {
+            "method": "GET",
+            "path": "/",
+            "handler": "list",
+            "description": "List all products"
+          },
+          {
+            "method": "GET",
+            "path": "/:id",
+            "handler": "getById",
+            "description": "Get product by ID"
+          },
+          {
+            "method": "POST",
+            "path": "/",
+            "handler": "create",
+            "description": "Create a new product",
+            "protected": true,
+            "requestBody": {
+              "name": { "type": "string", "required": true },
+              "description": { "type": "string", "required": false },
+              "price": { "type": "number", "required": true }
+            }
+          },
+          {
+            "method": "PUT",
+            "path": "/:id",
+            "handler": "update",
+            "description": "Update product",
+            "protected": true
+          },
+          {
+            "method": "DELETE",
+            "path": "/:id",
+            "handler": "delete",
+            "description": "Delete product",
+            "admin": true
+          }
+        ]
+      }
+    },
+    "user_management": {
+      "description": "Complete user management API",
+      "resources": [
+        {
+          "type": "api",
+          "config": {
+            "name": "users",
+            "resource": "User",
+            "methods": [
+              {
+                "method": "POST",
+                "path": "/register",
+                "handler": "register",
+                "description": "Register a new user",
+                "requestBody": {
+                  "email": { "type": "string", "required": true },
+                  "password": { "type": "string", "required": true },
+                  "name": { "type": "string", "required": true }
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/login",
+                "handler": "login",
+                "description": "Login user",
+                "requestBody": {
+                  "email": { "type": "string", "required": true },
+                  "password": { "type": "string", "required": true }
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/profile",
+                "handler": "getProfile",
+                "description": "Get user profile",
+                "protected": true
+              },
+              {
+                "method": "PUT",
+                "path": "/profile",
+                "handler": "updateProfile",
+                "description": "Update user profile",
+                "protected": true
+              }
+            ]
+          }
+        },
+        {
+          "type": "database",
+          "config": {
+            "tableName": "users",
+            "columns": [
+              { "name": "id", "type": "uuid", "required": true, "unique": true },
+              { "name": "email", "type": "string", "required": true, "unique": true },
+              { "name": "password_hash", "type": "string", "required": true },
+              { "name": "name", "type": "string", "required": true },
+              { "name": "is_active", "type": "boolean", "required": true, "default": true }
+            ],
+            "indexes": [
+              { "columns": ["email"], "unique": true },
+              { "columns": ["is_active"] }
+            ],
+            "timestamps": true
+          }
+        }
+      ]
+    },
+    "market_betting": {
+      "description": "Betting market API and database",
+      "resources": [
+        {
+          "type": "api",
+          "config": {
+            "name": "markets",
+            "resource": "Market",
+            "methods": [
+              {
+                "method": "GET",
+                "path": "/",
+                "handler": "listMarkets",
+                "description": "List active markets"
+              },
+              {
+                "method": "GET",
+                "path": "/:id",
+                "handler": "getMarketById",
+                "description": "Get market details"
+              },
+              {
+                "method": "POST",
+                "path": "/",
+                "handler": "createMarket",
+                "description": "Create a new market",
+                "admin": true
+              },
+              {
+                "method": "POST",
+                "path": "/:id/place-bet",
+                "handler": "placeBet",
+                "description": "Place a bet on market",
+                "protected": true
+              }
+            ]
+          }
+        },
+        {
+          "type": "database",
+          "config": {
+            "tableName": "markets",
+            "columns": [
+              { "name": "id", "type": "uuid", "required": true, "unique": true },
+              { "name": "title", "type": "string", "required": true },
+              { "name": "description", "type": "string", "required": false },
+              { "name": "status", "type": "string", "required": true, "default": "active" },
+              { "name": "pool_a", "type": "number", "required": true, "default": 0 },
+              { "name": "pool_b", "type": "number", "required": true, "default": 0 },
+              { "name": "metadata", "type": "json", "required": false }
+            ],
+            "indexes": [
+              { "columns": ["status"] },
+              { "columns": ["created_at"], "name": "idx_markets_created" }
+            ],
+            "timestamps": true
+          }
+        }
+      ]
+    },
+    "dashboard_components": {
+      "description": "Common dashboard React components",
+      "resources": [
+        {
+          "type": "component",
+          "config": {
+            "name": "StatCard",
+            "type": "functional",
+            "hasStyles": true,
+            "hasTests": true,
+            "props": [
+              { "name": "title", "type": "string", "required": true, "description": "Card title" },
+              { "name": "value", "type": "string | number", "required": true, "description": "Main value" },
+              { "name": "trend", "type": "number", "required": false, "description": "Percentage change" },
+              { "name": "icon", "type": "React.ReactNode", "required": false }
+            ]
+          }
+        },
+        {
+          "type": "component",
+          "config": {
+            "name": "DataTable",
+            "type": "functional",
+            "hasStyles": true,
+            "hasTests": true,
+            "props": [
+              { "name": "columns", "type": "Column[]", "required": true },
+              { "name": "data", "type": "any[]", "required": true },
+              { "name": "loading", "type": "boolean", "required": false },
+              { "name": "onRowClick", "type": "(row: any) => void", "required": false }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,170 @@
+---
+# ============================================================
+# Linkerd mTLS authorization policies — StellarFox
+# ============================================================
+#
+# Architecture:
+#   frontend  → backend  (port 3001)
+#   backend   → indexer  (port 3002)
+#   prometheus → backend (port 9464, metrics scrape)
+#
+# Each Server resource declares which port on a workload is
+# governed by Linkerd policy. Each ServerAuthorization (or
+# AuthorizationPolicy + MeshTLSAuthentication for Linkerd 2.14+)
+# declares which authenticated identities may reach that server.
+#
+# Identities are the Linkerd-assigned SPIFFE IDs derived from the
+# pod's ServiceAccount:
+#   <service-account>.<namespace>.serviceaccount.identity.linkerd.cluster.local
+#
+# Unlisted callers are denied at the proxy layer before the
+# application process sees the connection.
+# ============================================================
+
+# ── backend: HTTP API port ────────────────────────────────────
+apiVersion: policy.linkerd.io/v1beta3
+kind: Server
+metadata:
+  name: backend-api
+  namespace: stellarfox
+  labels:
+    app: stellarfox-backend
+spec:
+  podSelector:
+    matchLabels:
+      app: stellarfox-backend
+  port: http
+  proxyProtocol: HTTP/1
+---
+# Allow the frontend service identity to call the backend API.
+apiVersion: policy.linkerd.io/v1beta3
+kind: AuthorizationPolicy
+metadata:
+  name: backend-api-allow-frontend
+  namespace: stellarfox
+spec:
+  targetRef:
+    group: policy.linkerd.io
+    kind: Server
+    name: backend-api
+  requiredAuthenticationRefs:
+    - name: frontend-identity
+      kind: MeshTLSAuthentication
+      group: policy.linkerd.io
+---
+# Allow the Prometheus scraper (in monitoring namespace) to reach
+# the backend metrics port via authenticated mesh traffic.
+apiVersion: policy.linkerd.io/v1beta3
+kind: AuthorizationPolicy
+metadata:
+  name: backend-api-allow-prometheus
+  namespace: stellarfox
+spec:
+  targetRef:
+    group: policy.linkerd.io
+    kind: Server
+    name: backend-api
+  requiredAuthenticationRefs:
+    - name: prometheus-identity
+      kind: MeshTLSAuthentication
+      group: policy.linkerd.io
+---
+# MeshTLSAuthentication: frontend pod identity
+apiVersion: policy.linkerd.io/v1beta3
+kind: MeshTLSAuthentication
+metadata:
+  name: frontend-identity
+  namespace: stellarfox
+spec:
+  identities:
+    - "frontend.stellarfox.serviceaccount.identity.linkerd.cluster.local"
+---
+# MeshTLSAuthentication: Prometheus scraper identity (in monitoring ns)
+apiVersion: policy.linkerd.io/v1beta3
+kind: MeshTLSAuthentication
+metadata:
+  name: prometheus-identity
+  namespace: stellarfox
+spec:
+  identities:
+    - "prometheus.monitoring.serviceaccount.identity.linkerd.cluster.local"
+
+---
+# ── backend: metrics port ─────────────────────────────────────
+apiVersion: policy.linkerd.io/v1beta3
+kind: Server
+metadata:
+  name: backend-metrics
+  namespace: stellarfox
+  labels:
+    app: stellarfox-backend
+spec:
+  podSelector:
+    matchLabels:
+      app: stellarfox-backend
+  port: metrics
+  proxyProtocol: HTTP/1
+---
+apiVersion: policy.linkerd.io/v1beta3
+kind: AuthorizationPolicy
+metadata:
+  name: backend-metrics-allow-prometheus
+  namespace: stellarfox
+spec:
+  targetRef:
+    group: policy.linkerd.io
+    kind: Server
+    name: backend-metrics
+  requiredAuthenticationRefs:
+    - name: prometheus-identity
+      kind: MeshTLSAuthentication
+      group: policy.linkerd.io
+
+---
+# ── indexer: HTTP port ────────────────────────────────────────
+apiVersion: policy.linkerd.io/v1beta3
+kind: Server
+metadata:
+  name: indexer-api
+  namespace: stellarfox
+  labels:
+    app: stellarfox-indexer
+spec:
+  podSelector:
+    matchLabels:
+      app: stellarfox-indexer
+  port: http
+  proxyProtocol: HTTP/1
+---
+apiVersion: policy.linkerd.io/v1beta3
+kind: AuthorizationPolicy
+metadata:
+  name: indexer-api-allow-backend
+  namespace: stellarfox
+spec:
+  targetRef:
+    group: policy.linkerd.io
+    kind: Server
+    name: indexer-api
+  requiredAuthenticationRefs:
+    - name: backend-identity
+      kind: MeshTLSAuthentication
+      group: policy.linkerd.io
+---
+apiVersion: policy.linkerd.io/v1beta3
+kind: MeshTLSAuthentication
+metadata:
+  name: backend-identity
+  namespace: stellarfox
+spec:
+  identities:
+    - "backend.stellarfox.serviceaccount.identity.linkerd.cluster.local"
+
+---
+# ── ServiceAccount for frontend ───────────────────────────────
+# (backend and indexer ServiceAccounts are in their own files)
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: frontend
+  namespace: stellarfox

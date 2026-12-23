@@ -8,11 +8,16 @@
     "test:integration": "npm --prefix backend run test:integration",
     "test:e2e": "npm --prefix backend run test:e2e && npm --prefix frontend run test:e2e",
     "test:coverage": "npm --prefix backend run test:coverage && npm --prefix frontend run test:coverage && npm --prefix indexer run test:coverage",
-    "test:all": "npm run test:unit && npm run test:integration && npm run test:e2e"
+    "test:all": "npm run test:unit && npm run test:integration && npm run test:e2e",
+    "test:mutation": "npm run test:mutation:backend && npm run test:mutation:frontend && npm run test:mutation:indexer",
+    "test:mutation:backend": "npm --prefix backend run test:mutation",
+    "test:mutation:frontend": "npm --prefix frontend run test:mutation",
+    "test:mutation:indexer": "npm --prefix indexer run test:mutation",
+    "test:mutation:report": "node scripts/generate-mutation-report.js",
     "test:e2e": "npm --prefix backend run test:e2e",
     "test:integration": "npm --prefix backend run test:integration",
     "docs:check": "python3 scripts/check-code-documentation.py --threshold 25",
-    "docs:coverage": "python3 scripts/check-code-documentation.py --threshold 0"
+    "docs:coverage": "python3 scripts/check-code-documentation.py --threshold 0",
     "format": "npm --prefix frontend run format && npm --prefix backend run format",
     "format:check": "npm --prefix frontend run format:check && npm --prefix backend run format:check",
     "lint": "npm --prefix frontend run lint && npm --prefix backend run lint",
