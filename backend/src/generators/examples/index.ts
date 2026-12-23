@@ -1,0 +1,1 @@
+export async function runAllExamples() {\n  console.log('Examples ready. See documentation for usage.');\n}\n
